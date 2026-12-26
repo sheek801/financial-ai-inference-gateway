@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def core(tmp_path_factory) -> Core:
 def real_core(tmp_path_factory) -> Core:
     """The release exactly as it runs. Skipped where the local embedding model has not been downloaded."""
     try:
-        return Core.load(Settings(data_dir=tmp_path_factory.mktemp("real")))
+        return Core.load(replace(Settings.from_env(), data_dir=tmp_path_factory.mktemp("real")))
     except ModelMissing as missing:
         pytest.skip(str(missing))
 

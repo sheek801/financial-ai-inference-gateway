@@ -21,9 +21,7 @@ def load_queries() -> list[RetrievalQuery]:
 def recall(search: Callable[[str], list[str]], queries: list[RetrievalQuery], k: int) -> float:
     """Average share of a query's relevant chunks found in the top k."""
     shares = [
-        len(set(search(q.query)[:k]) & set(q.relevant)) / min(k, len(q.relevant))
-        for q in queries
-        if q.relevant
+        len(set(search(q.query)[:k]) & set(q.relevant)) / len(set(q.relevant)) for q in queries if q.relevant
     ]
     return sum(shares) / len(shares)
 

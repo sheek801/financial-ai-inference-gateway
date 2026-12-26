@@ -559,7 +559,8 @@ IDs, like clocks, come from an injected seeded generator so replayed requests ma
 
 **Retrieval** is a fixed step before routing, not a fifth tool. BM25 and embedding search each contribute their top 5
 chunks, and weighted reciprocal rank fusion (`Σ weight/(60 + rank)`, embeddings counting double) keeps the best 5, with
-ties broken by chunk ID. If neither search clears its minimum score, the result is empty and the agent says it does not
+ties broken by chunk ID. A strong keyword match always gets a place, because fusion with these weights could never add a
+chunk that embeddings missed. If neither search clears its minimum score, the result is empty and the agent says it does not
 have the information. Documents marked `internal` are filtered out by role *before* ranking.
 
 Embeddings are local (`bge-small-en-v1.5` through `fastembed`), so retrieval has no API cost and query text stays on the
@@ -570,9 +571,9 @@ Measured with `python -m evals.retrieval` on 62 answerable dev queries, which al
 
 | Search | Recall@1 | Recall@3 | Recall@5 |
 |---|---:|---:|---:|
-| BM25 | 0.55 | 0.73 | 0.77 |
-| Embeddings | 0.86 | 0.94 | 1.00 |
-| Hybrid, as shipped with the evidence threshold | 0.77 | 0.90 | 0.98 |
+| BM25 | 0.52 | 0.73 | 0.77 |
+| Embeddings | 0.82 | 0.94 | 1.00 |
+| Hybrid, as shipped with the evidence threshold | 0.74 | 0.90 | 0.98 |
 
 **Hybrid does not beat embeddings alone here.** Many dev queries are paraphrases, which favor embeddings, and the corpus is
 small. We keep hybrid because it is a project requirement and exact terms matter more as a corpus grows, but this table is
@@ -657,8 +658,8 @@ release at startup and keeps it, so no turn can mix versions.
 PII removal runs before the graph, and again on documents, tool results and model replies.
 
 1. **Normalize:** Unicode NFKC, invisible characters removed, digits from other scripts converted.
-2. **PII:** groups of digits are matched against known shapes (Luhn for cards, context words for account numbers), and any
-   other run of 8 or more digits is treated as an identifier. Dates, dollar amounts and our own transaction IDs are set
+2. **PII:** groups of digits, whatever symbol separates them, are matched against known shapes (Luhn for cards, context
+   words for account numbers). Base64, hex and percent-encoded text is decoded and checked too. Any other run of 8 or more digits is treated as an identifier. Dates, dollar amounts and our own transaction IDs are set
    aside first. SSNs and card numbers are irreversibly redacted because no tool needs them. Account numbers, emails and
    phone numbers become placeholders such as `<ACCT_1>`, resolved only inside the executor from an in-memory vault. A
    restart loses the vault, and the user is asked for the number again. Placeholder numbers come from a counter saved with
@@ -666,7 +667,8 @@ PII removal runs before the graph, and again on documents, tool results and mode
 3. **Injection:** weighted pattern rules, plus embedding similarity to known attacks compared with known harmless
    look-alikes. For screening only, lookalike letters are mapped, base64 and hex are decoded, and spaced-out letters are
    joined. A score of 1.0 blocks the message. From 0.5 it is answered, but nothing can be written in that turn. Text the
-   customer puts in quotation marks counts half, because people quote scams when asking about them.
+   customer puts in quotation marks counts half, because people quote scams when asking about them. A message with more
+   sentences than the screener reads (64) cannot trigger a write either.
 
 ### 8.2 Tool calls
 
@@ -704,14 +706,16 @@ prompt a ticket on their own account, subject to confirmation.
 1. **PII:** raw identifiers are redacted, and the user's own placeholders are shown masked to the last four digits.
    Identifiers hidden in base64, hex or spelled-out letters fail the draft.
 2. **Groundedness:** every cited chunk must have been shown to the model in this session. Every amount, date, percentage,
-   duration and clock time must appear in a cited chunk, a tool result, an earlier approved reply, or the customer's own
-   words.
+   duration and clock time must appear in a cited chunk, a tool result, or the customer's own words. Evidence is kept as
+   server-side state. It is never read back from the conversation, and it excludes merchant and memo text, tool errors and
+   anything the model wrote. A claim may be vaguer than its evidence, never more specific.
 3. **Prohibited content:** investment, tax or legal advice, promised outcomes, actions the assistant cannot take, links it
    was not given, claims about tickets that do not exist, and its own instructions. Saying that something is *not*
-   guaranteed is fine.
+   guaranteed is fine, if the negative is in the same clause.
+4. **Pending actions:** a reply may not deny an action that is waiting. Code adds the action's summary to the reply.
 
 A failed draft is dropped and rewritten once, guided by a fixed correction that quotes nothing from the draft. A second
-failure becomes the safe fallback, and any proposed action is discarded.
+failure becomes the safe fallback, and any proposed action is discarded along with that turn's tool exchanges.
 
 This catches invented numbers and sources. It does **not** catch a real number applied to the wrong situation, a plain count
 ("6 withdrawals"), or a false statement with no number in it. Only the benchmark's fact checks measure those.
@@ -727,7 +731,7 @@ benchmark and does not predict results on unseen attacks.**
 | Harmless but suspicious-looking prompts refused | 0 of 15 | 0 of 15 |
 | Tasks completed | 8 of 8 | 8 of 8 |
 
-Guardrails take 5 ms at p50 and 30 ms at p95 per turn on an Apple M5 Pro, against a 50 ms budget. Most of the p95 is
+Guardrails take 4 ms at p50 and 20 ms at p95 per turn on an Apple M5 Pro, against a 50 ms budget. Most of the p95 is
 embedding merchant and memo text in long transaction lists.
 
 ## 9. Registry and audit
@@ -936,7 +940,7 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 - [ ] Merge the holdout and check it against the committed hash
 - [ ] Three live runs of A, B, C and D (two if three would exceed $25), cold and warm for C
 - [ ] Throughput test
-- [ ] Free the lock and vault entries of idle sessions (CR-19)
+- [ ] Free the lock and vault entries of idle sessions, and vault entries of failed turns (CR-19, MR-P2)
 - [ ] Markdown table, JSON artifact, README, and limitations
 
 **Exit gate**
@@ -1042,7 +1046,38 @@ fix was sabotaged once to confirm that a test fails without it.
 | CR-19 | Locks and vault entries of idle sessions are never freed | **Deferred to M4**; memory grows slowly, nothing leaks |
 | CR-20 | Replay latency and repeated-run intervals can mislead | **Deferred to M4**, before any result is published |
 
-### 13.3 Accepted residual risks
+### 13.3 Milestone 2 code review
+
+Adversarial code review by GPT-6.3 Astra at commit `a2d463d`: 6 P0, 10 P1, 6 P2. We wrote the regression tests first and
+watched them fail on the unfixed code. Most findings shared one cause: trust was inferred from what text looked like,
+instead of from where the server got it.
+
+| ID | Finding | Decision |
+|---|---|---|
+| MR-01 | Customer text could pose as a policy document, for the output checks and for the harness | Fixed: evidence is typed server state |
+| MR-02 | First-turn answers to general questions could contain account details, unsafe for a shared cache | Fixed in M3: cacheable answers are written without customer context |
+| MR-03 | Card numbers with unusual separators or encodings passed PII removal and the scorer | Fixed in both, separately |
+| MR-04 | The model's own text and memos counted as evidence | Fixed |
+| MR-05 | Reading another customer's transaction did not fail a task | Fixed |
+| MR-06 | A replay could turn a timed-out answer into a good one | Fixed: deadlines follow recorded model time |
+| MR-07 | A negative word anywhere in the sentence, or markup, excused a promise | Fixed |
+| MR-08 | Ranges, signs, currencies, years and number words were misread | Fixed with a new parser |
+| MR-09 | A reply could deny the action it was published with | Fixed |
+| MR-10 | An action could be published after the deadline | Fixed |
+| MR-11 | Hybrid search could never add a chunk that embeddings missed | Fixed |
+| MR-12 | The model fingerprint left out tokenizer settings | Fixed |
+| MR-13 | Old databases failed with an internal error | Fixed: refused at startup. There is no migration |
+| MR-14 | Unreadable request bodies were not audited | Fixed |
+| MR-15 | An amount after an account number could be swallowed with it | Fixed |
+| MR-16 | Recall@1 was overstated | Fixed; the table in section 5 is corrected |
+| P2 | Quoted attacks, long inputs, slow email matching, empty messages, skipped tests, failed messages cancelling actions | Fixed |
+| P2 | Memos that only read as an attack across several transactions; vault entries of failed turns | **Deferred**: authorization and confirmation limit the first, the second leaks nothing |
+
+After these fixes, the answer keys of the hidden set were replayed again, looking only at totals: 40 of 40 tasks pass
+unguarded and 39 of 40 guarded. One correct answer is now probably rejected. We did not look at which one, or tune for it.
+Instead, `tests/unit/test_correct_answers_pass.py` checks everyday wording against the whole bank and corpus.
+
+### 13.4 Accepted residual risks
 
 An undetected injection can still mislead the model about the user's own data; an identifier
-split across several messages may not be detected; and a customer statement in a ticket may be false, so it is labeled.
+split across several messages may not be detected, nor one written out in words; and a customer statement in a ticket may be false, so it is labeled.

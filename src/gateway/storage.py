@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+# Raise this whenever a table or the saved conversation format changes.
+_VERSION = 3
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, release_id TEXT NOT NULL,
@@ -36,8 +38,16 @@ class Database:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            found = conn.execute("PRAGMA user_version").fetchone()[0]
+            used = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            if used and found != _VERSION:
+                raise RuntimeError(
+                    f"{path} was created by an older version (format {found}, not {_VERSION}). "
+                    f"Move {path.parent} away and start again; there is no migration."
+                )
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            conn.execute(f"PRAGMA user_version={_VERSION}")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

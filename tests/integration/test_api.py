@@ -81,10 +81,11 @@ def test_malformed_json_is_not_echoed(client):
     assert response.status_code == 422 and "4111" not in response.text
 
 
-@pytest.mark.parametrize("content", ["{", '{"message": "Hi", "role": "admin"}'])
+@pytest.mark.parametrize("content", ["{", '{"message": "Hi", "role": "admin"}', b'{"message": "\xff\xfe"}'])
 def test_cr14_rejected_requests_are_audited_when_authenticated(client, service, content):
-    client.post("/v1/chat", headers=AUTH, content=content)
+    json_type = {"Content-Type": "application/json"}
+    assert client.post("/v1/chat", headers=AUTH | json_type, content=content).status_code in {400, 422}
     [record] = service.audit.records()
     assert (record.principal_id, record.error_code) == ("cust_alice", "invalid_request")
-    assert client.post("/v1/chat", content=content).status_code == 401
+    assert client.post("/v1/chat", headers=json_type, content=content).status_code == 401
     assert len(service.audit.records()) == 1

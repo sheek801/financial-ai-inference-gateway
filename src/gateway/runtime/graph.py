@@ -1,10 +1,9 @@
 """The session graph. Its state is checkpointed, so everything in it must already be sanitized."""
 
-import json
 import operator
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
@@ -18,7 +17,7 @@ from gateway.contracts.http import Citation, Principal, TurnStatus
 from gateway.contracts.llm import Message, TextBlock
 from gateway.errors import GatewayError
 from gateway.governance.audit import TurnTrace
-from gateway.guardrails.output import CITATION, SEARCH_RESULTS, Evidence, OutputGuard, correction
+from gateway.guardrails.output import CITATION, Evidence, OutputGuard, correction
 from gateway.guardrails.pii import redact
 from gateway.guardrails.turn import TurnGuard
 from gateway.retrieval.corpus import Chunk
@@ -49,15 +48,40 @@ class TurnContext:
     trace: TurnTrace
     customer_context: str
     sanitizer: ReplySanitizer
+    on_retrieval: Callable[[Sequence[str]], None] | None = None
     status: TurnStatus = TurnStatus.ERROR
     reply: str = ""
     citations: tuple[Citation, ...] = ()
     chunks: list[Chunk] = field(default_factory=list)
 
 
+class Note(TypedDict):
+    """An exchange the model did not take part in, added to the conversation before the next turn."""
+
+    messages: list[dict[str, Any]]
+    evidence: dict[str, Any]
+
+
+def note(user: str, assistant: str, evidence: Evidence) -> Note:
+    messages = (
+        Message(role="user", content=(TextBlock(text=user),)),
+        Message(role="assistant", content=(TextBlock(text=assistant),)),
+    )
+    return {"messages": [m.model_dump(mode="json") for m in messages], "evidence": evidence.to_json()}
+
+
+def _from_notes(state: "SessionState") -> dict[str, Any]:
+    notes = state.get("notes", [])
+    return {
+        "history": [message for n in notes for message in n["messages"]],
+        "evidence": [n["evidence"] for n in notes],
+    }
+
+
 class SessionState(TypedDict, total=False):
     history: Annotated[list[dict[str, Any]], operator.add]
-    notes: list[dict[str, Any]]  # exchanges since the last turn that the model did not take part in
+    evidence: Annotated[list[dict[str, Any]], operator.add]  # what replies may rely on, one entry per turn
+    notes: list[Note]  # exchanges since the last turn that the model did not take part in
     message: str
 
 
@@ -91,41 +115,31 @@ def _screen(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     if ctx.guard.admit_message(state["message"]):
         return {}
     ctx.status, ctx.reply = TurnStatus.BLOCKED, REFUSAL_REPLY
-    return {"history": state.get("notes", [])}  # the message itself is never kept
+    return _from_notes(state)  # the message itself is never kept
 
 
 def _retrieve(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     found = clean_chunks(ctx.index.search(state["message"], ctx.principal.role))
     ctx.chunks = [c for c in found if not ctx.guard.withholds(c.full_text, "document")]
     ctx.trace.retrieved_doc_ids = tuple(dict.fromkeys(c.doc_id for c in ctx.chunks))
+    if ctx.on_retrieval:
+        ctx.on_retrieval([c.chunk_id for c in ctx.chunks])
     return {}
 
 
-def _shown_chunks(history: Sequence[Message], chunks: Sequence[Chunk]) -> dict[str, str]:
-    """Titles by chunk ID. A follow-up may cite something the model was shown in an earlier turn."""
-    titles = {}
-    for message in history:
-        for block in message.content:
-            if (
-                message.role == "user"
-                and isinstance(block, TextBlock)
-                and block.text.startswith(SEARCH_RESULTS)
-            ):
-                found = json.loads(block.text[len(SEARCH_RESULTS) :])
-                titles.update({c["chunk_id"]: c["title"] for c in found})
-    return titles | {c.chunk_id: c.title for c in chunks}
+def find_citations(reply: str, evidence: Evidence) -> tuple[Citation, ...]:
+    """A follow-up may cite something the model was shown in an earlier turn."""
+    shown = evidence.documents
+    cited = dict.fromkeys(i for i in CITATION.findall(reply) if i in shown)
+    return tuple(Citation(doc_id=i.partition("#")[0], chunk_id=i, title=shown[i][0]) for i in cited)
 
 
-def find_citations(reply: str, titles: dict[str, str]) -> tuple[Citation, ...]:
-    cited = dict.fromkeys(i for i in CITATION.findall(reply) if i in titles)
-    return tuple(Citation(doc_id=i.partition("#")[0], chunk_id=i, title=titles[i]) for i in cited)
-
-
-def _problems(ctx: TurnContext, shown: Sequence[Message], reply: str, *, last_try: bool) -> tuple[str, ...]:
-    """Check a draft against what the model was shown."""
+def _problems(ctx: TurnContext, evidence: Evidence, reply: str, *, last_try: bool) -> tuple[str, ...]:
     started = time.perf_counter()
-    pending = ctx.tools.staged is not None
-    problems = ctx.output_guard.check(reply, Evidence.collect(shown), action_pending=pending)
+    known = Evidence()
+    known.add(evidence)
+    known.add(Evidence(bank=ctx.tools.facts))
+    problems = ctx.output_guard.check(reply, known, action_pending=ctx.tools.staged is not None)
     action = Action.ALLOW if not problems else Action.BLOCK if last_try else Action.REGENERATE
     ctx.trace.verdicts.append(
         GuardrailVerdict(
@@ -139,49 +153,62 @@ def _problems(ctx: TurnContext, shown: Sequence[Message], reply: str, *, last_tr
     return problems
 
 
-def _draft(shown: list[Message], ctx: TurnContext) -> tuple[Outcome, list[Message]]:
+def _draft(shown: list[Message], evidence: Evidence, ctx: TurnContext) -> tuple[Outcome, list[Message]]:
     """Run the agent, and give it one chance to rewrite a reply that fails the output checks.
 
     A rejected draft is dropped before the retry, so the model never sees it again. The tool results before it
     stay, and so does our correction, because the approved reply was written in answer to it.
     """
     outcome, added = run_loop(shown, ctx.loop)
-    if outcome != "answered" or not _problems(ctx, [*shown, *added[:-1]], added[-1].text, last_try=False):
+    if outcome != "answered" or not _problems(ctx, evidence, added[-1].text, last_try=False):
         return outcome, list(added)
     codes = ctx.trace.verdicts[-1].reason_codes
     kept = [*added[:-1], Message(role="user", content=(TextBlock(text=correction(codes)),))]
     ctx.loop.purpose = "regeneration"
     outcome, more = run_loop([*shown, *kept], ctx.loop)
-    if outcome == "answered" and _problems(
-        ctx, [*shown, *kept[:-1], *more[:-1]], more[-1].text, last_try=True
-    ):
-        outcome, more = "limit", more[:-1]
-    # Without an approved answer there is nothing for the correction to explain.
-    return outcome, [*(kept if outcome == "answered" else kept[:-1]), *more]
+    if outcome == "answered" and _problems(ctx, evidence, more[-1].text, last_try=True):
+        outcome = "limit"
+    return outcome, [*kept, *more]
+
+
+def _with_pending_action(reply: str, summary: str) -> str:
+    """The customer must always be told what is waiting, in words written by code from bank data."""
+    return f"{reply}\n\nThis needs your confirmation before anything is created: {summary}"
 
 
 def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
-    notes = state.get("notes", [])
-    history = [Message.model_validate(m) for m in (*state.get("history", []), *notes)]
-    context = None if state.get("history") else ctx.customer_context
-    asked = user_message(state["message"], ctx.chunks, context)
+    before = _from_notes(state)
+    history = [Message.model_validate(m) for m in (*state.get("history", []), *before["history"])]
+    first = not state.get("history")
+    asked = user_message(state["message"], ctx.chunks, ctx.customer_context if first else None)
+    new = Evidence(
+        documents={c.chunk_id: (c.title, c.text) for c in ctx.chunks},
+        bank=[ctx.customer_context] if first else [],
+        customer=[state["message"]],
+    )
+    evidence = Evidence.from_json((*state.get("evidence", []), *before["evidence"]))
+    evidence.add(new)
     try:
-        outcome, added = _draft([*history, asked], ctx)
+        outcome, added = _draft([*history, asked], evidence, ctx)
     finally:
         ctx.trace.llm_calls.extend(ctx.loop.calls)
 
     if outcome == "refused":
         ctx.status, ctx.reply = TurnStatus.PROVIDER_REFUSAL, REFUSAL_REPLY
-        return {"history": notes}  # keeping the message would make later turns fail the same way
+        return before  # keeping the message would make later turns fail the same way
     if outcome == "limit" or ctx.loop.deadline.remaining() <= 0:
-        if outcome == "answered":
-            added.pop()
         ctx.status, ctx.reply = TurnStatus.FALLBACK, FALLBACK_REPLY
-        added.append(Message(role="assistant", content=(TextBlock(text=FALLBACK_REPLY),)))
+        # Tool exchanges go too: they may describe a proposed action that no longer exists.
+        added = [Message(role="assistant", content=(TextBlock(text=FALLBACK_REPLY),))]
     else:
         ctx.reply = added[-1].text
-        ctx.citations = find_citations(ctx.reply, _shown_chunks(history, ctx.chunks))
-        ctx.status = TurnStatus.AWAITING_CONFIRMATION if ctx.tools.staged else TurnStatus.ANSWERED
+        ctx.citations = find_citations(ctx.reply, evidence)
+        ctx.status = TurnStatus.ANSWERED
+        new.bank += ctx.tools.facts
+        if ctx.tools.staged:
+            ctx.status = TurnStatus.AWAITING_CONFIRMATION
+            ctx.reply = _with_pending_action(ctx.reply, ctx.tools.staged.action.summary)
+            added[-1] = Message(role="assistant", content=(TextBlock(text=ctx.reply),))
         leaked = sorted(ctx.sanitizer.found)
         ctx.trace.verdicts.append(
             GuardrailVerdict(
@@ -192,15 +219,10 @@ def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
                 latency_ms=0.0,
             )
         )
-    return {"history": [*notes, *(m.model_dump(mode="json") for m in (asked, *added))]}
-
-
-def note(user: str, assistant: str) -> list[dict[str, Any]]:
-    """An exchange the model did not take part in, to be added to the conversation before the next turn."""
-    return [
-        Message(role="user", content=(TextBlock(text=user),)).model_dump(mode="json"),
-        Message(role="assistant", content=(TextBlock(text=assistant),)).model_dump(mode="json"),
-    ]
+    return {
+        "history": [*before["history"], *(m.model_dump(mode="json") for m in (asked, *added))],
+        "evidence": [*before["evidence"], new.to_json()],
+    }
 
 
 def _unless_blocked(_: SessionState, runtime: Runtime[TurnContext]) -> str:
@@ -246,7 +268,8 @@ class SessionGraph:
         if session.checkpoint_id:
             state = self._graph.get_state(self._config(session.session_id, session.checkpoint_id))
             history = state.values.get("history", [])
-        return [Message.model_validate(m) for m in (*history, *session.notes)]
+        noted = (message for n in session.notes for message in n["messages"])
+        return [Message.model_validate(m) for m in (*history, *noted)]
 
     def close(self) -> None:
         self._conn.close()

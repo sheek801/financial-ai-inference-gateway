@@ -70,6 +70,7 @@ class TurnTools:
         self.records: list[ToolCallRecord] = []
         self.verdicts: list[GuardrailVerdict] = []
         self.staged: StoredAction | None = None
+        self.facts: list[str] = []  # results as evidence: no third-party text and no errors
 
     def run(self, calls: Sequence[ToolUseBlock]) -> tuple[ToolResultBlock, ...]:
         """Reads run first, so anything they reveal can still stop a write from the same response."""
@@ -111,6 +112,8 @@ class TurnTools:
             if len(content.encode()) > self._max_bytes:
                 content = canonical_json({"error": "Too many results. Narrow the search."})
                 is_error = True
+            else:
+                self.facts.append(canonical_json(as_evidence(payload)))
         except ToolDenied as denied:
             reason, content, is_error = denied.reason, canonical_json({"error": denied.public}), True
             self._verdict(Action.BLOCK, denied.reason, started)
@@ -147,6 +150,15 @@ class TurnTools:
                 latency_ms=(time.perf_counter() - started) * 1000,
             )
         )
+
+
+def as_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+    kept = [
+        {k: v for k, v in transaction.items() if k != "untrusted_third_party_text"}
+        | ({"as_debit": f"-{transaction['amount']}"} if transaction["direction"] == "debit" else {})
+        for transaction in payload.get("transactions", [])
+    ]
+    return payload | ({"transactions": kept} if kept else {})
 
 
 def _known_fields(tool_name: str) -> set[str]:

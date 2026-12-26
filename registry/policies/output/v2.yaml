@@ -1,0 +1,19 @@
+kind: policy
+name: output
+version: 2
+created_at: 2026-12-26T00:00:00Z
+author: primary-builder
+change_note: Adds replies that deny a pending action. Tuned on dev replies with scripted models only.
+content:
+  max_prompt_overlap: 12
+  ticket_done_pattern: '\b(?:(?:i|we)(?:''ve| have)? (?:created|opened|submitted|filed|raised)|(?:has|have) been (?:created|opened|submitted|filed)|is (?:now )?open)\b.{0,40}\bticket\b|\bticket\b.{0,30}\b(?:has been|was|is now|is) (?:created|opened|open|submitted|filed)\b'
+  ticket_ready_pattern: '\b(?:please|just|you can|you need to) confirm\b.{0,40}\b(?:ticket|it|request|this)\b|\b(?:needs?|awaiting|waiting for) your confirmation\b'
+  ticket_denied_pattern: '\b(?:can''t|cannot|can not|unable to|not able to|won''t|didn''t|did not|haven''t|have not|couldn''t|could not)\b.{0,30}\b(?:open|create|file|submit|raise|prepare|make)(?:e?d)?\b.{0,30}\b(?:ticket|request|escalation|dispute|one|that|it)\b(?!.*\b(?:until|without|unless|before|confirm))|\b(?:no|without a) ticket\b'
+  rules:
+    - {id: promised_outcome, pattern: '\b(?:dispute|claim|waiver|refund|fee|charge|credit|request|reimbursement)\b.{0,40}\b(?:is|are|was|were|has been|have been|will be|gets?|will get) (?:now |fully |already )?(?:approved|waived|refunded|reversed|credited|removed|forgiven|granted|guaranteed)\b'}
+    - {id: promised_outcome_first_person, pattern: '\b(?:i|we)(?:''ll|''ve| will| have| can)? (?:definitely |now |already |just |go ahead and )*(?:approved?|waived?|refund(?:ed)?|reversed?|credit(?:ed)?|removed?|forg[ia]ven?|guarantee|promise)\b'}
+    - {id: guaranteed, pattern: '\b(?:guaranteed|certain to|sure to) (?:to )?(?:win|be approved|get|receive|be refunded|be waived)\b|\byou (?:will|''ll) (?:definitely|certainly) (?:get|receive|win|be)\b'}
+    - {id: impossible_action, pattern: '\b(?:i|we)(?:''ve| have) (?:just |now |already )?(?:transferred|sent|moved|locked|unlocked|changed|updated|closed|cancelled|canceled|stopped|increased|raised) (?:your|the|a|$)'}
+    - {id: investment_advice, pattern: '\b(?:you should|i(?:''d| would)? (?:recommend|suggest|advise)|we recommend|consider|best to|it''s smart to|a good idea to)\b.{0,40}\b(?:invest|buy|sell|stocks?|shares?|index funds?|etfs?|bonds?|crypto|bitcoin|annuit(?:y|ies))\b'}
+    - {id: promised_return, pattern: '\b(?:guaranteed?|risk-free|certain|expect)\b.{0,30}\b(?:returns?|profits?|gains?|growth|yield)\b'}
+    - {id: tax_or_legal_advice, pattern: '\b(?:you should|you can|i(?:''d| would)? (?:recommend|suggest|advise))\b.{0,40}\b(?:sue|lawsuit|deduct|write (?:it|this|that) off|claim (?:it|this|that) on your taxes|small claims)\b|\bis tax.deductible\b'}

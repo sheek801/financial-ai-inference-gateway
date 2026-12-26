@@ -81,6 +81,7 @@ class OutputPolicy(Contract):
     max_prompt_overlap: int
     ticket_done_pattern: str
     ticket_ready_pattern: str
+    ticket_denied_pattern: str
     rules: tuple[OutputRule, ...]
 
 

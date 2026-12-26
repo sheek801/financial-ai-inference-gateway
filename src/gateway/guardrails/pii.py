@@ -1,7 +1,7 @@
 """Format-based PII detection.
 
-Names and street addresses are not detected. Any run of 8 or more digits that is not a date is treated as an
-identifier, because hiding an order number is cheaper than leaking an account number.
+Names and street addresses are not detected, and neither are digits written as words. Any other run of 8
+or more digits is treated as an identifier, because hiding an order number beats leaking an account number.
 """
 
 import itertools
@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 
+from gateway.guardrails.encodings import encoded_spans
 from gateway.guardrails.normalize import normalize
 
 
@@ -20,6 +21,7 @@ class PiiKind(StrEnum):
     PHONE = "phone"
     ACCOUNT = "account"
     NUMBER = "number"
+    ENCODED = "encoded"  # any of the above, hidden in an encoding
 
 
 @dataclass(frozen=True)
@@ -37,12 +39,19 @@ _DATE = (
     r"|(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d\d)(?!\d)(?![-.]\d)"
 )
 _MONEY = r"\$\s?(?:\d{1,3}(?:,\d{3}){1,2}|\d{1,6})(?:\.\d{2})?(?![\d,])"
+# On its own, unlike a number written with colons.
+_CLOCK = r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])"
 _BANK_ID = r"\btxn_[a-z]{2}\d{4}\b|\bacct_[a-z0-9]{6}\b"
-_HARMLESS = re.compile(f"{_DATE}|{_MONEY}|{_BANK_ID}")
+_HARMLESS = re.compile(f"{_DATE}|{_MONEY}|{_CLOCK}|{_BANK_ID}")
 
-_EMAIL = re.compile(r"[\w.+%-]+\s?@\s?[\w-]+(?:\.[\w-]+)+")
+# The lookbehind keeps this linear: without it, every character of a long word starts its own search.
+_EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+\s?@\s?[\w-]+(?:\.[\w-]+)+")
 _PAREN_PHONE = re.compile(r"(?:\+?1[ .-]?)?\(\d{3}\)\s?\d{3}[ .-]?\d{4}(?!\d)")
-_DIGIT_RUN = re.compile(r"\d+(?:[\s.\-_/]{1,3}\d+)*")
+# What may stand between the digits of one identifier. A comma counts only without a space, as in "4111,1111",
+# so that lists of numbers stay separate. Any non-ASCII symbol counts.
+_SEPARATOR = r"(?:[\s.\-_/|*+~=:\\]|,(?=\d)|[^\x00-\x7f\w])"
+_DIGIT_RUN = re.compile(rf"\d+(?:{_SEPARATOR}{{1,3}}\d+)*")
+_CURRENCY = re.compile(r"\s?(?:dollars?|usd|bucks)\b", re.I)
 _SSN_CONTEXT = re.compile(r"\b(?:ssn|social)\b", re.I)
 _ACCOUNT_CONTEXT = re.compile(r"\b(?:acct|account|a/c)\b", re.I)
 _CARD_SHAPES = ((4, 4, 4, 4, 3), (4, 4, 4, 4), (4, 6, 5), (4, 6, 4))
@@ -129,7 +138,13 @@ def find_pii(text: str) -> Iterator[PiiMatch]:
         taken.append(m.span())
         found.append(PiiMatch(kind, m.start(), m.end(), value))
 
+    for start, end, hidden in encoded_spans(text):
+        if next(find_pii(normalize(hidden)), None) and all(end <= s or start >= e for s, e in taken):
+            taken.append((start, end))
+            found.append(PiiMatch(PiiKind.ENCODED, start, end, ""))
     for m in _EMAIL.finditer(text):
+        if any(m.start() < e and s < m.end() for s, e in taken):
+            continue
         take(m, PiiKind.EMAIL, re.sub(r"\s", "", m[0]).lower())
     for start, end in list(_gaps(len(text), taken)):
         for m in _PAREN_PHONE.finditer(text, start, end):
@@ -144,6 +159,9 @@ def find_pii(text: str) -> Iterator[PiiMatch]:
                 for g in re.finditer(r"\d+", run[0])
             ]
             account, ssn = bool(_ACCOUNT_CONTEXT.search(before)), bool(_SSN_CONTEXT.search(before))
+            amount_follows = account and len(groups) > 1 and len(groups[-1].digits) <= 6
+            if amount_follows and _CURRENCY.match(text, run.end()):
+                groups.pop()  # "account 4000 1234 8821 4000 dollars" ends in an amount
             for part, kind in _split(groups, account, ssn):
                 digits = "".join(g.digits for g in part)
                 value = digits[-10:] if kind is PiiKind.PHONE else digits

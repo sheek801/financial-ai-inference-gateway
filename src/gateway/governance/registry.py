@@ -35,7 +35,7 @@ _DIRECTORIES = {
 }
 
 
-_INDEX_VERSION = "hybrid/1"
+_INDEX_VERSION = "hybrid/2"
 
 
 class RegistryError(RuntimeError):
@@ -126,6 +126,9 @@ def load_release(
         return sha256_json(sorted((n, e.content_hash) for n, e in entries[kind].items()))
 
     retrieval = RetrievalPolicy.model_validate(content(ArtifactKind.POLICY, "retrieval"))
+    pinned = (manifest.embedding_model, manifest.embedding_revision)
+    if pinned != (retrieval.embedding_model, retrieval.embedding_revision):
+        raise RegistryError(f"release {release_id} and its retrieval policy name different embedding models")
     index_hash = retrieval_index_hash(keyword_index_hash, retrieval)
     if index_hash != manifest.retrieval_index_hash:
         raise RegistryError(

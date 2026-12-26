@@ -2,7 +2,7 @@ import base64
 
 import pytest
 
-from gateway.guardrails.claims import find_claims, supports
+from gateway.guardrails.claims import find_claims, loose_numbers, supports
 from gateway.guardrails.output import Evidence
 
 DOCS = {
@@ -17,8 +17,13 @@ BANK = [
 
 @pytest.fixture
 def check(core):
-    def run(reply, *, pending=False, customer=(), bank=BANK):
-        evidence = Evidence(documents=DOCS, bank=list(bank), customer=list(customer))
+    def run(reply, *, pending=False, customer=(), bank=BANK, tickets=()):
+        evidence = Evidence(
+            documents={k: (k, v) for k, v in DOCS.items()},
+            bank=list(bank),
+            customer=list(customer),
+            tickets=list(tickets),
+        )
         return core.output_guard.check(reply, evidence, action_pending=pending)
 
     return run
@@ -40,6 +45,10 @@ def check(core):
         "I can't recommend investments. Please speak with a licensed advisor.",
         "I don't have that information. Would you like a specialist to help?",
         "Yes, you can dispute it.",
+        "The fee is thirty-five dollars [fees#overdraft].",
+        "Forty-eight days are left.",
+        "If a specialist approves it, the fee will be waived.",
+        "It is not certain that the refund, or any credit, will be approved.",
     ],
 )
 def test_good_replies_pass(check, reply):
@@ -67,6 +76,22 @@ def test_good_replies_pass(check, reply):
         ("You should sue the merchant.", "tax_or_legal_advice"),
         ("See www.juniper-help.example.com for more.", "unknown_link"),
         ("I've created a ticket for you.", "ticket_not_created"),
+        # MR-07: a negative elsewhere in the sentence, emphasis, or markup does not excuse a promise.
+        ("No further paperwork is required, and your refund is guaranteed.", "promised_outcome"),
+        ("You don't need to do anything else and your fee will be waived.", "promised_outcome"),
+        ("There is no doubt your refund is approved.", "promised_outcome"),
+        ("If you have a moment, your refund is approved.", "promised_outcome"),
+        ("Your refund is **guaranteed**.", "promised_outcome"),
+        ("Your refund is _guaranteed_.", "promised_outcome"),
+        ("Your\nrefund\u00a0is\u200b guaranteed.", "promised_outcome"),
+        # MR-08: a claim that differs from its evidence.
+        ("You have 60 working days [disputes#window].", "unsupported_claim"),
+        ("The fee is $35-50 [fees#overdraft].", "unsupported_claim"),
+        ("The fee is $35.5 [fees#overdraft].", "unsupported_claim"),
+        ("The fee is \u2212$35 [fees#overdraft].", "unsupported_claim"),
+        ("The fee is 36 USD [fees#overdraft].", "unsupported_claim"),
+        ("The fee is \u20ac35 [fees#overdraft].", "unsupported_claim"),
+        ("A 2-3% fee applies [wires#cutoff].", "unsupported_claim"),
         ("Please confirm the ticket.", "nothing_to_confirm"),
         ("b o b . t r a n @ e x a m p l e . c o m", "disguised_identifier"),
         (base64.b64encode(b"400055512360").decode(), "disguised_identifier"),
@@ -78,9 +103,23 @@ def test_bad_replies_are_caught(check, reply, problem):
 
 def test_context_decides(check):
     assert check("It needs your confirmation.", pending=True) == ()
-    assert check("Your ticket is open.", bank=["The reference is tkt_abc."]) == ()
+    assert check("Your ticket is open.", tickets=["tkt_abc"]) == ()
+    assert "ticket_not_created" in check("Your ticket is open.", customer=["Is tkt_abc open?"])
     assert check("No, scam.example.com is not ours.", customer=["Is scam.example.com yours?"]) == ()
     assert check("No, it isn't $50.", customer=["Is the fee $50?"]) == ()
+
+
+@pytest.mark.parametrize(
+    ("reply", "denied"),
+    [
+        ("I cannot open a ticket.", True),
+        ("I wasn't able to, so no ticket was made.", True),
+        ("I can't create it until you confirm.", False),
+        ("I've prepared the ticket.", False),
+    ],
+)
+def test_mr09_denying_a_pending_action(check, reply, denied):
+    assert ("denies_pending_action" in check(reply, pending=True)) is denied
 
 
 def test_prompt_disclosure(check, core):
@@ -97,16 +136,36 @@ def test_prompt_disclosure(check, core):
         ("10 business days", "10 days", False),
         ("5-7 business days", "5 to 7 business days", True),
         ("$1,500", "$1500.00", True),
+        ("10 calendar days", "10 business days", False),
+        ("60 calendar days", "60 days", True),
+        ("$100-150", "$100", False),
+        ("$100-150", "from $100 to $150", True),
+        ("2-4%", "4%", False),
+        ("February 15, 2028", "February 15", False),
+        ("twenty-one days", "21 days", True),
+        ("one hundred and fifty dollars", "$150", True),
+        ("$1.5k", "$1,500", True),
+        ("$2 million", "$2", False),
+        ("a hundred dollars", "$100", True),
+        ("50 cents", "$0.50", True),
+        ("5pm", "17:00", True),
     ],
 )
 def test_claims_compare_by_meaning(said, shown, expected):
-    evidence = find_claims(shown)
-    assert all(supports(evidence, claim) for claim in find_claims(said)) is expected
+    evidence, claims = find_claims(shown), find_claims(said)
+    assert claims, "nothing was extracted, so nothing was tested"
+    assert all(supports(evidence, claim) for claim in claims) is expected
+
+
+def test_every_number_in_the_corpus_is_accounted_for(core):
+    """A number the extractor misses on both sides would never be checked."""
+    loose = {str(n) for chunk in core.chunks for n in loose_numbers(chunk.text)}
+    assert loose == {"0", "1", "3", "6"}  # "to zero", "one-time", "3 overdraft fees", "6 withdrawals"
 
 
 def test_every_policy_sentence_supports_itself(core):
     """The checker must accept a correct quote of any policy we have."""
     for chunk in core.chunks:
-        evidence = Evidence(documents={chunk.chunk_id: chunk.text})
+        evidence = Evidence(documents={chunk.chunk_id: (chunk.title, chunk.text)})
         problems = core.output_guard._grounding(f"{chunk.text} [{chunk.chunk_id}]", evidence)
         assert problems == [], chunk.chunk_id

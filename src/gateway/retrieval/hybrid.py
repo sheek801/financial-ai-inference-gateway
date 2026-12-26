@@ -37,16 +37,21 @@ class HybridIndex:
         return sorted(scored, key=lambda row: (-row[0], row[1]))
 
     def search(self, query: str, role: Role) -> list[Chunk]:
-        """The best chunks, or nothing when neither search finds convincing evidence."""
+        """The best chunks, or nothing when neither search finds convincing evidence.
+
+        A strong keyword match always gets a place. Fusion alone can never admit one that embeddings missed,
+        because embeddings count double.
+        """
         policy = self.policy
         keyword = self.bm25.ranked(query, role)[: policy.candidates]
         dense = self.dense(query, role)[: policy.candidates]
-        convincing = (keyword and keyword[0][0] >= policy.min_bm25) or (
-            dense and dense[0][0] >= policy.min_cosine
-        )
-        if not convincing:
+        strong_keyword = bool(keyword) and keyword[0][0] >= policy.min_bm25
+        if not strong_keyword and not (dense and dense[0][0] >= policy.min_cosine):
             return []
         merged = fuse(
             [(1.0, [i for _, i in keyword]), (policy.dense_weight, [i for _, i in dense])], policy.rrf_k
         )
-        return [self._chunks[i] for i in merged[: policy.limit]]
+        best = merged[: policy.limit]
+        if strong_keyword and keyword[0][1] not in best:
+            best[-1] = keyword[0][1]
+        return [self._chunks[i] for i in best]

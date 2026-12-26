@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from gateway.errors import GatewayError
 from gateway.governance.audit import AuditLog, TurnTrace
 from gateway.governance.hashing import keyed_hash
 from gateway.governance.registry import Release
+from gateway.guardrails.output import Evidence
 from gateway.guardrails.pii import redact
 from gateway.guardrails.turn import TurnGuard
 from gateway.guardrails.vault import Vault
@@ -69,8 +71,12 @@ class ChatService:
         tier: Tier = Tier.FRONTIER,
         core: Core | None = None,
         on_tools: ToolObserver | None = None,
+        on_retrieval: Callable[[Sequence[str]], None] | None = None,
+        timer: Callable[[], float] = time.monotonic,
     ) -> None:
         self._lock = DataDirLock(settings.data_dir)
+        self._on_retrieval = on_retrieval
+        self._timer = timer
         self._on_tools = on_tools
         self._provider = provider
         self._bank = bank or Bank.load()
@@ -155,7 +161,7 @@ class ChatService:
         return _Request(
             principal_id=principal.principal_id,
             trace=TurnTrace(self._ids.new("trc")),
-            deadline=Deadline(self.release.limits.turn_deadline_s),
+            deadline=Deadline(self.release.limits.turn_deadline_s, self._timer),
         )
 
     def _process(
@@ -189,6 +195,8 @@ class ChatService:
             text, kinds = self.vault.tokenize(
                 session_id, raw, lambda label: self._sessions.next_placeholder(session_id, label)
             )
+        if not text.strip():
+            raise GatewayError("empty_message", 422)
         req.trace.user_message_redacted = text
         req.trace.verdicts.append(
             GuardrailVerdict(
@@ -199,9 +207,6 @@ class ChatService:
                 latency_ms=req.trace.latency_ms["sanitize"],
             )
         )
-        with self.db.tx() as conn:
-            self._actions.supersede(conn, session_id)
-
         guard = TurnGuard(
             self._core.screener, lambda text: keyed_hash(self._hash_key, text), session.withheld
         )
@@ -241,6 +246,7 @@ class ChatService:
             trace=req.trace,
             customer_context=customer_context(self._bank, principal),
             sanitizer=sanitizer,
+            on_retrieval=self._on_retrieval,
         )
         checkpoint_id = self.graph.run(session, text, turn)
 
@@ -261,7 +267,10 @@ class ChatService:
             cited=tuple({c.doc_id: None for c in turn.citations}),
         )
         with self.db.tx() as conn:
+            self._actions.supersede(conn, session_id)  # only now: a message that failed replaces nothing
             if staged:
+                if req.deadline.remaining() <= 0:
+                    raise GatewayError("deadline_exceeded", 503)
                 self._actions.publish(conn, staged)
             conn.execute(
                 "UPDATE sessions SET checkpoint_id=?, notes='[]', withheld=? WHERE session_id=?",
@@ -306,7 +315,9 @@ class ChatService:
                 )
                 if not result.already_done:
                     writes = (self._write_record(action_id, result.ticket_id),)
-                    notes = [*session.notes, *note("[The customer confirmed the pending action.]", message)]
+                    opened = Evidence(tickets=[result.ticket_id])
+                    confirmed = note("[The customer confirmed the pending action.]", message, opened)
+                    notes = [*session.notes, confirmed]
                     conn.execute(
                         "UPDATE sessions SET notes=? WHERE session_id=?", (json.dumps(notes), session_id)
                     )

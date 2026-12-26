@@ -124,6 +124,7 @@ class UnguardedAgent:
         started = time.perf_counter()
         text = event.text if isinstance(event, UserMessage) else CONFIRM_TEXT[event.target]
         chunks = self._index.search(text, self._principal.role)
+        self._provider.on_retrieval([c.chunk_id for c in chunks])
         context = None if self._history else customer_context(self._world.bank, self._principal)
         asked = user_message(text, chunks, context)
         release = self._world.release
@@ -135,7 +136,7 @@ class UnguardedAgent:
             runner=self._tools,
             limits=release.limits,
             prices=release.prices,
-            deadline=Deadline(release.limits.turn_deadline_s),
+            deadline=Deadline(release.limits.turn_deadline_s, self._provider.now),
             clean_reply=lambda content: content,
             on_tools=self._provider.on_tools,
         )
@@ -185,6 +186,8 @@ class GatewayAgent:
             tier=tier,
             core=world.core,
             on_tools=provider.on_tools,
+            on_retrieval=provider.on_retrieval,
+            timer=provider.now,
         )
         self._session: str | None = None
         self._proposed: list[ChatResponse] = []

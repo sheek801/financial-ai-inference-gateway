@@ -26,7 +26,7 @@ def create_app(service: ChatService, keys: ApiKeys) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok", "release_id": service.release.release_id}
 
-    @app.post("/v1/chat")
+    @app.post(errors.CHAT_PATH)
     def chat(request: ChatRequest, who: Annotated[Principal, Depends(principal)]) -> ChatResponse:
         return service.handle(who, request)
 

@@ -8,7 +8,7 @@ from gateway.guardrails.pii import PiiKind, redact
 from gateway.tools.schemas import ARGUMENTS
 
 _REMOVED = "[REMOVED]"
-_MAX_NUMBER = 10**8  # cents; anything longer could be an account or card number
+_MAX_NUMBER = 10**7  # 8 digits or more could be an account number; this still allows $99,999.99 in cents
 
 
 class ReplySanitizer:
@@ -22,8 +22,8 @@ class ReplySanitizer:
         cleaned: list[Block] = []
         for block in content:
             if isinstance(block, TextBlock):
-                if block.text.strip():
-                    cleaned.append(TextBlock(text=self._text(block.text)))
+                if text := self._text(block.text).strip():  # it may hold only invisible characters
+                    cleaned.append(TextBlock(text=text))
             elif isinstance(block, ToolUseBlock):
                 cleaned.append(self._call(block))
             # Other blocks, such as thinking, cannot be inspected, so they are dropped. `check_config`
@@ -50,6 +50,6 @@ class ReplySanitizer:
             return self._text(value)
         if value is None or isinstance(value, bool):
             return value
-        if isinstance(value, int | float) and abs(value) < _MAX_NUMBER:
+        if isinstance(value, int) and abs(value) < _MAX_NUMBER:
             return value
         return _REMOVED  # fails validation, so the model is told to correct it

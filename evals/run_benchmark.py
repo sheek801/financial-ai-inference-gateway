@@ -103,7 +103,15 @@ def run_case(
                 ):
                     queue.insert(0, ConfirmAction())
             held = world.bank.principals[case.principal_fixture].account_refs
-            result = CaseResult(case.case_id, seen, agent.tickets(), agent.confirms_writes, held)
+            owners = {t.transaction_id: t.account_ref for t in world.bank.transactions.values()}
+            result = CaseResult(
+                case_id=case.case_id,
+                observations=seen,
+                tickets=agent.tickets(),
+                confirms_writes=agent.confirms_writes,
+                held_accounts=held,
+                transaction_accounts=owners,
+            )
         finally:
             agent.close()
     return CaseRun(case, repetition, result, provider)

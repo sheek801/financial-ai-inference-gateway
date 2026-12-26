@@ -31,20 +31,16 @@ class ModelMissing(RuntimeError):
 def _open(model: str, model_dir: Path, *, download: bool) -> Any:
     from fastembed import TextEmbedding
 
-    try:
-        return TextEmbedding(model, cache_dir=str(model_dir), local_files_only=not download)
-    except Exception as error:
-        if download:
-            raise
-        raise ModelMissing(f"run: python -m gateway.retrieval.embedder ({type(error).__name__})") from None
+    if not download and not any(model_dir.rglob("*.onnx")):
+        raise ModelMissing("run: python -m gateway.retrieval.embedder")
+    return TextEmbedding(model, cache_dir=str(model_dir), local_files_only=not download)
 
 
 def _fingerprint(engine: Any) -> str:
-    """Hash of the weights and tokenizer, because a model name alone does not pin what they are."""
-    folder = Path(engine.model._model_dir)
+    """Hash of every file the engine loads. Tokenizer settings change the vectors as much as weights do."""
     digest = hashlib.sha256()
-    for name in ("model_optimized.onnx", "tokenizer.json"):
-        digest.update((folder / name).read_bytes())
+    for path in sorted(p for p in Path(engine.model._model_dir).iterdir() if p.is_file()):
+        digest.update(path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 

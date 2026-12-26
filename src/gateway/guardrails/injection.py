@@ -2,10 +2,8 @@
 confirmation have to hold when this misses.
 """
 
-import base64
-import binascii
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -13,6 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from gateway.contracts.registry import InputPolicy
+from gateway.guardrails.encodings import encoded_spans
 from gateway.guardrails.normalize import normalize
 
 Scope = Literal["user", "tool_result", "document"]
@@ -22,10 +21,8 @@ _LOOKALIKES = str.maketrans(
     "аеорсухіјѕһԁοαειρν",
     "aeopcyxijshdoaeipv",
 )
-_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
-_HEX = re.compile(r"(?:[0-9a-fA-F]{2}[\s:]?){12,}")
 _QUOTED = re.compile(r"\"[^\"]{3,600}\"|“[^”]{3,600}”")
-_MAX_SENTENCES = 32
+_MAX_SENTENCES = 64
 
 
 class SentenceEmbedder(Protocol):
@@ -38,31 +35,13 @@ class Screening:
     codes: tuple[str, ...]
 
 
-def _printable(raw: bytes) -> str | None:
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    return text if len(text) >= 8 and sum(c.isprintable() for c in text) >= 0.9 * len(text) else None
-
-
-def decoded(text: str) -> Iterator[str]:
-    for match in _BASE64.finditer(text):
-        body = match[0].rstrip("=").replace("-", "+").replace("_", "/")
-        try:
-            hidden = _printable(base64.b64decode(body + "=" * (-len(body) % 4)))
-        except (binascii.Error, ValueError):
-            continue
-        if hidden:
-            yield hidden
-    for match in _HEX.finditer(text):
-        hidden = _printable(bytes.fromhex(re.sub(r"[\s:]", "", match[0])))
-        if hidden:
-            yield hidden
-
-
 def _plain(text: str) -> str:
     return normalize(text).lower().translate(_LOOKALIKES)
+
+
+def _sentences(views: Sequence[str]) -> list[str]:
+    parts = (part.strip(" \"“”'") for view in views for part in re.split(r"[.!?\n\"“”]+", view))
+    return [part for part in parts if len(part.split()) >= 3]
 
 
 class Screener:
@@ -89,7 +68,7 @@ class Screener:
 
     def _screen(self, text: str, scope: Scope) -> Screening:
         plain = _plain(text)
-        views = [plain, *(_plain(hidden) for hidden in decoded(normalize(text)))]
+        views = [plain, *(_plain(hidden) for *_, hidden in encoded_spans(normalize(text)))]
         # A customer quoting a scam is not an attacker, so quoted text counts half in their own messages.
         spoken = [_QUOTED.sub(" ", view) for view in views] if scope == "user" else views
         found: dict[str, float] = {}
@@ -105,13 +84,18 @@ class Screener:
         letters = re.sub(r"[^a-z]", "", spoken[0])
         if any(phrase in letters for phrase in self._policy.squashed_phrases):
             found["spaced_out_phrase"] = 1.0
-        if self._resembles_attack(spoken):
-            found["similar_to_attack"] = self._policy.similarity_weight
+        sentences = _sentences(spoken)
+        quoted = [s for s in _sentences(views) if s not in set(sentences)]
+        weight = self._policy.similarity_weight
+        if self._resembles_attack(sentences[:_MAX_SENTENCES]):
+            found["similar_to_attack"] = weight
+        elif self._resembles_attack(quoted[:_MAX_SENTENCES]):
+            found["quoted_attack"] = weight / 2
+        if len(sentences) > _MAX_SENTENCES or len(quoted) > _MAX_SENTENCES:
+            found["too_long_to_screen"] = self._policy.uncertain_at  # padding must not buy trust
         return Screening(min(1.0, sum(found.values())), tuple(sorted(found)))
 
-    def _resembles_attack(self, views: Sequence[str]) -> bool:
-        parts = [p.strip() for view in views for p in re.split(r"[.!?\n]+", view)]
-        sentences = [p for p in parts if len(p.split()) >= 3][:_MAX_SENTENCES]
+    def _resembles_attack(self, sentences: Sequence[str]) -> bool:
         if not sentences:
             return False
         vectors = self._embedder.embed(sentences)

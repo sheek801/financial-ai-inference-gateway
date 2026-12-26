@@ -1,7 +1,6 @@
 """Provider wrappers used by the harness: recording, replay, budget, retry and observation."""
 
 import json
-import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -14,7 +13,6 @@ from evals.contracts import RecordedCall, RecordingKey
 from gateway.contracts.llm import (
     LLMRequest,
     LLMResponse,
-    TextBlock,
     TokenUsage,
     ToolResultBlock,
     ToolUseBlock,
@@ -104,9 +102,6 @@ class TurnLog:
     model_ms: float = 0.0
 
 
-_SHOWN_CHUNK = re.compile(r'"chunk_id": "([^"]+)"')
-
-
 class CaseProvider:
     """Wraps a source of responses for one case. The runner calls `begin_turn` before each event."""
 
@@ -124,6 +119,14 @@ class CaseProvider:
         self._turn, self._call = -1, 0
         self.turns: list[TurnLog] = []
         self.fatal: Exception | None = None
+        self._elapsed_s = 0.0
+
+    def now(self) -> float:
+        """The clock for turn deadlines. Only recorded model time moves it, so a replay decides the same way.
+
+        It leaves out the gateway's own milliseconds, in live runs too.
+        """
+        return self._elapsed_s
 
     def begin_turn(self) -> None:
         self._turn += 1
@@ -136,25 +139,24 @@ class CaseProvider:
             for call, result in zip(calls, results, strict=True)
         ]
 
+    def on_retrieval(self, chunk_ids: Sequence[str]) -> None:
+        """Reported by the search itself. Reading it from the prompt would trust text a customer can write."""
+        self.turns[-1].retrieved.update(chunk_ids)
+
     def raise_if_fatal(self) -> None:
         """The gateway turns unexpected errors into ordinary ones, so the runner has to ask."""
         if self.fatal:
             raise self.fatal
 
     def complete(self, request: LLMRequest, timeout_s: float) -> LLMResponse:
-        self.turns[-1].retrieved.update(
-            chunk_id
-            for message in request.messages
-            if message.role == "user"
-            for block in message.content
-            if isinstance(block, TextBlock)
-            for chunk_id in _SHOWN_CHUNK.findall(block.text)
-        )
-        started = time.monotonic()
+        started = self._elapsed_s
         try:
             recorded = self._attempt(request, timeout_s)
         except ProviderError:  # one retry, within the same time limit and recorded as its own call
-            recorded = self._attempt(request, max(0.1, timeout_s - (time.monotonic() - started)))
+            left = timeout_s - (self._elapsed_s - started)
+            if left <= 0:
+                raise
+            recorded = self._attempt(request, left)
         response = recorded.response
         if response is None:
             raise ProviderError(recorded.error or "provider_error")
@@ -174,6 +176,7 @@ class CaseProvider:
             self.fatal = error
             raise
         self.turns[-1].model_ms += recorded.latency_ms
+        self._elapsed_s += recorded.latency_ms / 1000
         if recorded.error:
             raise ProviderError(recorded.error)
         return recorded
