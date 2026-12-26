@@ -10,6 +10,9 @@ __pycache__/
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+api_keys.json
 
 # Local state
 *.db
