@@ -112,6 +112,11 @@ class CachePair(Contract):
     why: str
 
 
+class RetrievalQuery(Contract):
+    query: str
+    relevant: tuple[str, ...]  # chunk IDs; empty when the corpus has no answer
+
+
 class OverlayDocument(Contract):
     doc_id: str
     title: str

@@ -49,6 +49,54 @@ class TurnLimits(Contract):
     pending_action_ttl_s: int
 
 
+class ScreeningRule(Contract):
+    id: str
+    pattern: str  # matched against lowercase text
+    weight: float = Field(gt=0, le=1)
+    scopes: frozenset[Literal["user", "tool_result", "document"]]
+
+
+class InputPolicy(Contract):
+    """Parsed from the `input` policy."""
+
+    block_at: float
+    uncertain_at: float
+    min_similarity: float
+    min_margin: float
+    similarity_weight: float
+    rules: tuple[ScreeningRule, ...]
+    squashed_phrases: tuple[str, ...]
+    attack_examples: tuple[str, ...]
+    benign_examples: tuple[str, ...]
+
+
+class OutputRule(Contract):
+    id: str
+    pattern: str
+
+
+class OutputPolicy(Contract):
+    """Parsed from the `output` policy."""
+
+    max_prompt_overlap: int
+    ticket_done_pattern: str
+    ticket_ready_pattern: str
+    rules: tuple[OutputRule, ...]
+
+
+class RetrievalPolicy(Contract):
+    """Parsed from the `retrieval` policy. Results are empty when both best scores are below their minimum."""
+
+    embedding_model: str
+    embedding_revision: str
+    candidates: int
+    limit: int
+    rrf_k: int
+    dense_weight: float
+    min_bm25: float
+    min_cosine: float
+
+
 class ArtifactPin(Contract):
     kind: ArtifactKind
     name: str

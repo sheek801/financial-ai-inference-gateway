@@ -58,7 +58,7 @@ def test_simultaneous_requests_with_the_same_key(pending, alice):
 
 
 def test_retry_returns_the_stored_response_without_a_model_call(make_service, alice):
-    service, key = make_service(script(say("The fee is $30."))), uuid.uuid4()
+    service, key = make_service(script(say("The bank can help."))), uuid.uuid4()
     first = ask(service, alice, "Wire fee?", key=key)
     assert ask(service, alice, "Wire fee?", key=key) == first
     original, retry = service.audit.records()

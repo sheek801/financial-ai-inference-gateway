@@ -10,11 +10,14 @@ from gateway.contracts.llm import ToolResultBlock, ToolUseBlock
 from gateway.contracts.tools import StoredAction, ToolCallRecord
 from gateway.governance.hashing import canonical_json, keyed_hash
 from gateway.guardrails.pii import redact
+from gateway.guardrails.turn import TurnGuard
 from gateway.tools.authorization import AuthorizedCall, Authorizer, ToolDenied
 from gateway.tools.fixtures import Bank
 from gateway.tools.impl import banking
 from gateway.tools.pending_actions import PendingActions
 from gateway.tools.schemas import ARGUMENTS, WRITES
+
+WITHHELD = "[withheld: this text looked like instructions]"
 
 
 class ToolRunner(Protocol):
@@ -52,7 +55,9 @@ class TurnTools:
         resolve_account: Callable[[str], str | None],
         hash_key: bytes,
         max_result_bytes: int,
+        guard: TurnGuard,
     ) -> None:
+        self._guard = guard
         self._bank = bank
         self._authorizer = authorizer
         self._actions = actions
@@ -80,6 +85,8 @@ class TurnTools:
             allowed = self._authorizer.authorize(self._principal, call.name, call.input, self._resolve)
             logged = redact_strings(allowed.canonical_arguments())
             if call.name in WRITES:
+                if self._guard.restricted:
+                    raise ToolDenied("turn_restricted", "This action is not available in this turn.")
                 if self.staged is not None:
                     raise ToolDenied("second_write_in_turn", "Only one action can be proposed at a time.")
                 self.staged = self._actions.stage(self._principal, self._session_id, allowed, self._statement)
@@ -93,9 +100,12 @@ class TurnTools:
                 authorization = "allowed"
                 payload = run_read(self._bank, allowed)
                 for transaction in payload.get("transactions", []):
-                    transaction["untrusted_third_party_text"] = redact_strings(
-                        transaction["untrusted_third_party_text"]
+                    transaction["untrusted_third_party_text"] = self._screened(
+                        redact_strings(transaction["untrusted_third_party_text"])
                     )
+                if self._guard.restricted and self.staged is not None:
+                    self.staged = None
+                    payload["notice"] = "The proposed action was cancelled. Nothing is awaiting confirmation."
                 executed = True
             content, is_error = canonical_json(payload), False
             if len(content.encode()) > self._max_bytes:
@@ -119,6 +129,13 @@ class TurnTools:
             )
         )
         return ToolResultBlock(tool_use_id=call.id, content=content, is_error=is_error)
+
+    def _screened(self, fields: dict[str, str]) -> dict[str, str]:
+        """Withhold a field that reads like instructions, or both when they only do so together."""
+        shown = {k: WITHHELD if self._guard.withholds(v, "tool_result") else v for k, v in fields.items()}
+        if shown == fields and self._guard.withholds(" ".join(fields.values()), "tool_result"):
+            return dict.fromkeys(fields, WITHHELD)
+        return shown
 
     def _verdict(self, action: Action, code: str, started: float) -> None:
         self.verdicts.append(

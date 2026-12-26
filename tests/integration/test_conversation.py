@@ -20,7 +20,7 @@ def test_multi_turn_conversation_creates_one_audited_ticket(make_service, alice)
             use(("transaction_lookup", {"account_ref": "acct_alchk1", "merchant_contains": "volt"})),
             say("The Volt Electronics charge was $912.40, posted June 3, 2026."),
             use(("dispute_policy_check", {"account_ref": "acct_alchk1", "transaction_id": "txn_al0003"})),
-            say("Yes, until August 2, 2026 [dispute-windows#card-and-debit-purchases] [made-up#chunk]."),
+            say("Yes, until August 2, 2026 [dispute-windows#card-and-debit-purchases]."),
             use(TICKET),
             say("I've prepared a ticket. Please confirm it."),
         )
@@ -100,7 +100,7 @@ def test_provider_refusal_is_its_own_status(make_service, alice):
 def test_provider_failure_can_be_retried_with_the_same_key(make_service, alice):
     import uuid
 
-    outcomes = iter([ProviderError("provider_timeout"), say("The fee is $30.")])
+    outcomes = iter([ProviderError("provider_timeout"), say("The bank can help.")])
 
     def respond(_):
         outcome = next(outcomes)
@@ -110,8 +110,8 @@ def test_provider_failure_can_be_retried_with_the_same_key(make_service, alice):
 
     service, key = make_service(respond), uuid.uuid4()
     with pytest.raises(GatewayError, match="provider_timeout"):
-        ask(service, alice, "Wire fee?", key=key)
-    assert ask(service, alice, "Wire fee?", key=key).message == "The fee is $30."
+        ask(service, alice, "Hello?", key=key)
+    assert ask(service, alice, "Hello?", key=key).message == "The bank can help."
     assert [r.error_code for r in service.audit.records()] == ["provider_timeout", None]
 
 

@@ -19,6 +19,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: lint-imports
+      - run: python -m gateway.retrieval.embedder  # without it, tests that need the real model are skipped
       - run: pytest
       - run: python -m evals.dataset evals/datasets/dev
       - run: python -m evals.run_benchmark --mode scripted

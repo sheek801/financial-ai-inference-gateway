@@ -18,6 +18,7 @@ class Session:
     turn_count: int
     checkpoint_id: str | None  # the last committed conversation state; anything newer never happened
     notes: tuple[dict[str, Any], ...]  # exchanges handled without the model, not yet in the conversation
+    withheld: frozenset[str]  # fingerprints of third-party text already hidden in this session
 
 
 class Sessions:
@@ -71,7 +72,13 @@ class Sessions:
                 conn.execute("UPDATE sessions SET state='ended' WHERE session_id=?", (session_id,))
         if stale:
             raise GatewayError("session_ended", 409)
-        return Session(session_id, row["turn_count"], row["checkpoint_id"], tuple(json.loads(row["notes"])))
+        return Session(
+            session_id=session_id,
+            turn_count=row["turn_count"],
+            checkpoint_id=row["checkpoint_id"],
+            notes=tuple(json.loads(row["notes"])),
+            withheld=frozenset(json.loads(row["withheld"])),
+        )
 
     def next_placeholder(self, session_id: str, label: str) -> int:
         with self._db.tx() as conn:

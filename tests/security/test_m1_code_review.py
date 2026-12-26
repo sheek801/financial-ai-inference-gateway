@@ -44,7 +44,7 @@ def everywhere(service) -> str:
 
 @pytest.mark.parametrize("end_session_first", [False, True])
 def test_cr01_retry_after_losing_access_returns_nothing(make_service, alice, end_session_first):
-    service, key = make_service(script(say("Your Volt charge was $912.40."))), uuid.uuid4()
+    service, key = make_service(script(say("You asked about Volt."))), uuid.uuid4()
     first = ask(service, alice, "Volt?", key=key)
     reduced = alice.model_copy(update={"account_refs": frozenset()})
     if end_session_first:
@@ -126,10 +126,11 @@ def test_cr03_pii_in_any_part_of_a_reply_goes_nowhere(make_service, alice):
 # ---- CR-04 documents and citations
 
 
-def test_cr04_pii_in_a_document_goes_nowhere(make_service, alice):
+def test_cr04_pii_in_a_document_goes_nowhere(make_service, alice, monkeypatch):
     service = make_service(script(say("See [doc#intro].")))
     planted = Chunk("doc#intro", "doc", "Contact x@example.com", "SSN 123-45-6789", f"Card {CARD}", "public")
-    service._index.search = lambda *_: [planted, replace(planted, chunk_id=f"doc#{RAW_CARD}")]
+    planted_too = replace(planted, chunk_id=f"doc#{RAW_CARD}")
+    monkeypatch.setattr(service._core.index, "search", lambda *_: [planted, planted_too])
     response = ask(service, alice, "read it")
     assert response.citations[0].title == "Contact [EMAIL REDACTED]"
     seen = everywhere(service)
@@ -312,11 +313,11 @@ def test_cr15_late_reply_offers_nothing(make_service, alice, monkeypatch):
 # ---- CR-18 one process per data directory
 
 
-def test_cr18_second_process_is_refused(make_service, tmp_path, bank):
+def test_cr18_second_process_is_refused(make_service, tmp_path, bank, core):
     from gateway.providers.scripted import ScriptedProvider
     from gateway.runtime.service import ChatService
     from gateway.settings import Settings
 
     make_service(lambda _: say("ok"))
     with pytest.raises(RuntimeError, match="already using"):
-        ChatService(Settings(data_dir=tmp_path), ScriptedProvider(lambda _: say("ok")), bank=bank)
+        ChatService(Settings(data_dir=tmp_path), ScriptedProvider(lambda _: say("ok")), bank=bank, core=core)

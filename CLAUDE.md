@@ -3,7 +3,7 @@
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
 
-**Status:** Milestone 1 is built. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
+**Status:** Milestones 1 and 2 are built. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
 
 ## Stack
 
@@ -19,6 +19,7 @@ All customers, accounts, transactions and policies are synthetic. Never add real
 python3.13 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
+python -m gateway.retrieval.embedder   # once: downloads the local embedding model (free, 67 MB)
 pytest                          # unit and integration tests; no network, no API keys
 pytest -m live                  # provider smoke tests; needs credentials, costs money
 ruff check . && ruff format --check .
@@ -26,6 +27,7 @@ lint-imports                    # enforces the architecture boundaries below
 
 python -m evals.dataset evals/datasets/dev    # validate a dataset
 python -m evals.run_benchmark --mode scripted # check the harness; not a benchmark
+python -m evals.retrieval                     # compare BM25, embeddings and hybrid on dev
 python -m evals.run_benchmark --mode replay   # recompute metrics from recorded responses
 python -m evals.run_benchmark --mode live --max-usd 25
 ```
@@ -57,6 +59,7 @@ These hold regardless of what the model outputs. `lint-imports` checks the impor
 - Money is integer cents in tools and `Decimal` for USD cost. Never `float`.
 - Tools and evals use an injected clock, ID generator and seed. No `datetime.now()` or unseeded randomness.
 - A published file in `registry/` is immutable. To change it, add a new version and update the release.
+- The pinned corpus must screen clean. A flagged policy document switches off tickets for everyone who asks about it.
 - Unit tests use the scripted provider. Its results are never reported as benchmark numbers.
 - In replay mode, a missing recording is an error. Never fall through to a live call.
 - The runtime models are `claude-sonnet-5` and `claude-haiku-5-5` with thinking off. Do not use Opus at runtime.

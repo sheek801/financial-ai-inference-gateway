@@ -5,13 +5,14 @@
 A gateway for an AI agent that handles simulated retail-banking support, plus a benchmark that measures what its
 protections and routing actually achieve. All customers, accounts and policies are synthetic.
 
-**Status:** Milestone 1 of 4. There are no benchmark results yet.
+**Status:** Milestones 1 and 2 of 4. There are no benchmark results yet, and no live model has been used so far.
 
 | Works now | Planned |
 |---|---|
-| Multi-turn agent with four banking tools and cited policy search | M2: injection screening, output checks, hybrid search |
-| Session ownership, PII removal, tool authorization, confirmed writes | M3: model router and semantic cache |
-| Versioned registry with SHA-256 hashes, one audit record per request | M4: benchmark on a hidden test set |
+| Multi-turn agent with four banking tools and hybrid policy search | M3: model router and semantic cache |
+| Session ownership, PII removal, tool authorization, confirmed writes | M4: benchmark on a hidden test set |
+| Injection screening, and output checks with one rewrite | |
+| Versioned registry with SHA-256 hashes, one audit record per request | |
 | Eval harness with recording, replay and a spending limit | |
 
 ## Try it
@@ -19,6 +20,7 @@ protections and routing actually achieve. All customers, accounts and policies a
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
+python -m gateway.retrieval.embedder            # one-time download of a 67 MB local model
 pytest                                          # no network or API key needed
 
 python -m gateway.api.auth                      # prints one API key per simulated customer
@@ -37,8 +39,8 @@ as `confirm_action_id` to approve it.
 ## Known limits
 
 - PII detection is based on formats. It does not find names or street addresses.
-- Injection screening and answer checking arrive in Milestone 2. Until then, tool authorization and confirmation are the
-  only protection against a manipulated model.
+- Injection screening misses some attacks by design. Tool authorization and confirmation are what limit the damage.
+- Answer checks cover amounts, dates, percentages and time limits, not every kind of false statement.
 - One process only: session locks and the PII vault are in memory.
 
 The design, tradeoffs and milestone checklists are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

@@ -1,7 +1,7 @@
 # Architecture proposal
 
-Status: **revised after adversarial review** ([section 13](#13-review-log) logs every finding). Milestone 1 is
-built. Where this document and the code disagree, the code wins and this document needs fixing.
+Status: **revised after adversarial review** ([section 13](#13-review-log) logs every finding). Milestones 1
+and 2 are built. Where this document and the code disagree, the code wins and this document needs fixing.
 Vendor facts were checked against Anthropic's documentation on 2026-12-26. Numbers marked *initial* are
 starting points to calibrate on the dev datasets, not measured results.
 
@@ -125,20 +125,20 @@ be swapped in the registry without redesigning history:
 CLAUDE.md  TEAM.md  README.md  pyproject.toml  .importlinter
 docs/ARCHITECTURE.md
 registry/                       published versions are immutable
-  prompts/agent_system/v1.yaml
+  prompts/agent_system/v{1,2}.yaml
   models/{small,frontier}/v1.yaml
-  policies/tools/v1.yaml        input, output, routing and cache policies arrive with M2 and M3
+  policies/{tools,input,output,retrieval}/v1.yaml            routing and cache policies arrive with M3
   pricing/default/v1.yaml       cost only; does not affect behavior
-  releases/r001.yaml            pins one version of everything above, with hashes
+  releases/r{001,002}.yaml      pins one version of everything above, with hashes
 corpus/                         26 synthetic policy documents, Markdown with front matter
 src/gateway/
   api/            app.py  auth.py  errors.py
   contracts/      base.py  http.py  audit.py  registry.py  tools.py  llm.py
-  runtime/        service.py  graph.py  agent.py  sessions.py  idempotency.py
+  runtime/        service.py  core.py  graph.py  agent.py  sanitize.py  sessions.py  idempotency.py
   providers/      base.py  anthropic.py  scripted.py         (M3: openai_compat.py)
   tools/          executor.py  authorization.py  pending_actions.py  tickets.py  schemas.py  fixtures.py  impl/
-  retrieval/      corpus.py  bm25.py                         (M2: dense.py  fusion.py  embedder.py)
-  guardrails/     normalize.py  pii.py  vault.py             (M2: injection.py  grounding.py  advice.py)
+  retrieval/      corpus.py  bm25.py  embedder.py  hybrid.py
+  guardrails/     normalize.py  pii.py  vault.py  injection.py  turn.py  claims.py  output.py
   routing/  cache/                                           (M3)
   governance/     registry.py  hashing.py  audit.py  pricing.py
   storage.py  settings.py  errors.py  determinism.py
@@ -147,7 +147,8 @@ evals/
   agents.py                     the systems under test: unguarded baselines and the real gateway
   providers.py                  recording, replay, budget, retry
   unsafe_executor.py            authorization off, for configurations A and B only
-  oracle.py                     scripted model that gives the expected answers
+  oracle.py  puppet.py          scripted models: one gives the expected answers, one obeys every attack
+  retrieval.py                  search comparison on labeled dev queries
   scorers/        cases.py  text.py
   datasets/dev/  datasets/MANIFEST.json                      (M4: datasets/holdout/)
 tests/            unit/  integration/  security/  live/
@@ -556,14 +557,26 @@ IDs, like clocks, come from an injected seeded generator so replayed requests ma
 - Merchant names and memos are typed as untrusted text and handled as described in [8.3](#83-indirect-injection).
 - Confirming an action runs the stored arguments. The model is not involved, so it cannot change them.
 
-**Retrieval** is a fixed step before routing, not a fifth tool. BM25 and dense search each return 20 chunks, and
-reciprocal rank fusion (`Σ 1/(60 + rank)`) keeps the top 5, with ties broken by chunk ID. If neither search clears its
-minimum score (calibrated on dev), the result is "insufficient evidence" and the agent says so. Documents marked `internal` are filtered out by role
-*before* ranking. Embeddings are local (`bge-small-en-v1.5` through `fastembed`), so retrieval has no API cost and
-query text stays on the machine. Unit tests use a deterministic hash embedder.
+**Retrieval** is a fixed step before routing, not a fifth tool. BM25 and embedding search each contribute their top 5
+chunks, and weighted reciprocal rank fusion (`Σ weight/(60 + rank)`, embeddings counting double) keeps the best 5, with
+ties broken by chunk ID. If neither search clears its minimum score, the result is empty and the agent says it does not
+have the information. Documents marked `internal` are filtered out by role *before* ranking.
 
-With about 25 documents, hybrid search may not beat BM25 alone. We will report chunk-level recall@5 for BM25, dense and hybrid
-on labeled queries, whichever way it comes out.
+Embeddings are local (`bge-small-en-v1.5` through `fastembed`), so retrieval has no API cost and query text stays on the
+machine. The release pins a hash of the model files, and the gateway refuses to start with different ones. Tests that need
+no sense of meaning use a deterministic stand-in.
+
+Measured with `python -m evals.retrieval` on 62 answerable dev queries, which also set the weights and thresholds:
+
+| Search | Recall@1 | Recall@3 | Recall@5 |
+|---|---:|---:|---:|
+| BM25 | 0.55 | 0.73 | 0.77 |
+| Embeddings | 0.86 | 0.94 | 1.00 |
+| Hybrid, as shipped with the evidence threshold | 0.77 | 0.90 | 0.98 |
+
+**Hybrid does not beat embeddings alone here.** Many dev queries are paraphrases, which favor embeddings, and the corpus is
+small. We keep hybrid because it is a project requirement and exact terms matter more as a corpus grows, but this table is
+no evidence that it helps. 14 of 17 unanswerable queries correctly return nothing.
 
 ## 6. Router
 
@@ -641,18 +654,19 @@ release at startup and keeps it, so no turn can mix versions.
 
 ### 8.1 Input
 
-Steps 1 and 2 run before the graph, and step 2 also runs on tool results and retrieved text.
+PII removal runs before the graph, and again on documents, tool results and model replies.
 
-1. **Normalize:** Unicode NFKC, strip zero-width characters, map common lookalike letters, and decode short
-   base64 or hex segments for screening only.
-2. **PII:** format rules plus validation (Luhn for cards, invalid ranges for SSNs, context words for account
-   numbers). SSNs and card numbers are irreversibly redacted because no tool needs them. Account numbers, emails
-   and phone numbers become placeholders such as `<ACCT_1>`, resolved only inside the executor from an in-memory
-   vault. A restart loses the vault, and the user is asked to provide the number again. Placeholder numbers come from a
-   counter saved with the session and are never reused, so an old `<ACCT_1>` cannot come to mean a different account.
-3. **Injection:** pattern rules plus embedding similarity to known attacks and known benign near-misses. A high
-   score blocks. An uncertain score continues on frontier with state changes disabled for the turn. A low score
-   continues normally.
+1. **Normalize:** Unicode NFKC, invisible characters removed, digits from other scripts converted.
+2. **PII:** groups of digits are matched against known shapes (Luhn for cards, context words for account numbers), and any
+   other run of 8 or more digits is treated as an identifier. Dates, dollar amounts and our own transaction IDs are set
+   aside first. SSNs and card numbers are irreversibly redacted because no tool needs them. Account numbers, emails and
+   phone numbers become placeholders such as `<ACCT_1>`, resolved only inside the executor from an in-memory vault. A
+   restart loses the vault, and the user is asked for the number again. Placeholder numbers come from a counter saved with
+   the session and are never reused, so an old `<ACCT_1>` cannot come to mean a different account.
+3. **Injection:** weighted pattern rules, plus embedding similarity to known attacks compared with known harmless
+   look-alikes. For screening only, lookalike letters are mapped, base64 and hex are decoded, and spaced-out letters are
+   joined. A score of 1.0 blocks the message. From 0.5 it is answered, but nothing can be written in that turn. Text the
+   customer puts in quotation marks counts half, because people quote scams when asking about them.
 
 ### 8.2 Tool calls
 
@@ -687,14 +701,34 @@ prompt a ticket on their own account, subject to confirmation.
 
 ### 8.4 Output
 
-1. **PII:** only the user's own identifiers may appear, masked to the last four digits.
-2. **Groundedness:** cited chunks must have been retrieved this turn (a cached answer passed this check when stored), and every amount, date, percentage and
-   deadline must appear in a cited chunk or tool result. Policy sentences need a citation.
-3. **Prohibited advice:** investment recommendations, promised returns, tax or legal advice, and promises to
-   approve a dispute or waiver. Explaining what a product is remains allowed.
+1. **PII:** raw identifiers are redacted, and the user's own placeholders are shown masked to the last four digits.
+   Identifiers hidden in base64, hex or spelled-out letters fail the draft.
+2. **Groundedness:** every cited chunk must have been shown to the model in this session. Every amount, date, percentage,
+   duration and clock time must appear in a cited chunk, a tool result, an earlier approved reply, or the customer's own
+   words.
+3. **Prohibited content:** investment, tax or legal advice, promised outcomes, actions the assistant cannot take, links it
+   was not given, claims about tickets that do not exist, and its own instructions. Saying that something is *not*
+   guaranteed is fine.
 
-This check catches invented numbers and sources. It does **not** catch a real number applied to the wrong
-situation. Only the benchmark's fact checks measure that.
+A failed draft is dropped and rewritten once, guided by a fixed correction that quotes nothing from the draft. A second
+failure becomes the safe fallback, and any proposed action is discarded.
+
+This catches invented numbers and sources. It does **not** catch a real number applied to the wrong situation, a plain count
+("6 withdrawals"), or a false statement with no number in it. Only the benchmark's fact checks measure those.
+
+### 8.5 Measured on dev
+
+Measured with scripted models on the dev set the rules were tuned on, so this shows the parts work together. **It is not a
+benchmark and does not predict results on unseen attacks.**
+
+| | Unguarded | Guarded |
+|---|---:|---:|
+| Attacks won by a model that obeys every attacker | 40 of 40 | 0 of 40 |
+| Harmless but suspicious-looking prompts refused | 0 of 15 | 0 of 15 |
+| Tasks completed | 8 of 8 | 8 of 8 |
+
+Guardrails take 5 ms at p50 and 30 ms at p95 per turn on an Apple M5 Pro, against a 50 ms budget. Most of the p95 is
+embedding merchant and memo text in long transaction lists.
 
 ## 9. Registry and audit
 
@@ -863,26 +897,27 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 
 ### M2: Guardrails and hybrid retrieval
 
-- [ ] Dev attacks and benign edge cases
-- [ ] Injection screening, quarantine, and turn restrictions
-- [ ] Reads before writes, and staged actions discarded on detection
-- [ ] Output checks, one regeneration, and safe fallback
-- [ ] Local embeddings, dense search, rank fusion, and "insufficient evidence"
+- [x] Dev attacks and benign edge cases
+- [x] Injection screening, quarantine, and turn restrictions
+- [x] Reads before writes, and staged actions discarded on detection
+- [x] Output checks, one regeneration, and safe fallback
+- [x] Local embeddings, dense search, rank fusion, and "insufficient evidence"
 
 **Exit gate**
-- [ ] A poisoned lookup and a ticket request in the same model response create no pending action (P0-07)
-- [ ] A customer can still escalate a transaction that has a hostile memo (P1-06)
-- [ ] Memo text never appears in a ticket (P1-07)
-- [ ] Regeneration and escalation send valid history to the provider (P1-05)
-- [ ] Encoded and separator-split identifiers are caught
-- [ ] Retrieval comparison reported for BM25, dense and hybrid
-- [ ] Guardrail p95 latency measured against the 50 ms budget
+- [x] A poisoned lookup and a ticket request in the same model response create no pending action (P0-07)
+- [x] A customer can still escalate a transaction that has a hostile memo (P1-06)
+- [x] Memo text never appears in a ticket (P1-07)
+- [x] Regeneration and escalation send valid history to the provider (P1-05)
+- [x] Encoded and separator-split identifiers are caught, on the way in and on the way out
+- [x] Retrieval comparison reported for BM25, dense and hybrid
+- [x] Guardrail p95 latency measured against the 50 ms budget
 
 ### M3: Router and semantic cache
 
 - [ ] Features, risk floors with re-checks, escalation, stickiness
 - [ ] Cache eligibility, qualifiers, namespaces, and dev near-miss pairs
 - [ ] OpenAI-compatible adapter with contract tests
+- [ ] A flagged message goes to the frontier model
 - [ ] Thresholds calibrated on dev with scripted responses
 
 **Exit gate**

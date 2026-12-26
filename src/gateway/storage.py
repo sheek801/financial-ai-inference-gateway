@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, release_id TEXT NOT NULL,
   permissions_hash TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active', turn_count INTEGER NOT NULL DEFAULT 0,
   last_input_tokens INTEGER NOT NULL DEFAULT 0, placeholder_counters TEXT NOT NULL DEFAULT '{}',
-  checkpoint_id TEXT, notes TEXT NOT NULL DEFAULT '[]');
+  checkpoint_id TEXT, notes TEXT NOT NULL DEFAULT '[]', withheld TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS idempotency (
   principal_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
   trace_id TEXT NOT NULL, permissions_hash TEXT NOT NULL, release_id TEXT NOT NULL, response TEXT,

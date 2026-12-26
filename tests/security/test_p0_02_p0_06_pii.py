@@ -61,7 +61,8 @@ def test_pii_in_a_merchant_memo_and_in_the_model_reply(make_service, alice, tmp_
     assert response.message == "Their card is [CARD REDACTED]."
     assert_clean(service._provider.requests[-1].model_dump_json())
     assert_clean(stored_bytes(tmp_path))
-    assert service.audit.records()[0].guardrail_verdicts[1].action == "redact"
+    verdicts = service.audit.records()[0].guardrail_verdicts
+    assert [v.action for v in verdicts if (v.guardrail, v.stage) == ("pii", "output")] == ["redact"]
 
 
 def test_rejected_draft_and_crash_leave_nothing_behind(make_service, alice, tmp_path, caplog):

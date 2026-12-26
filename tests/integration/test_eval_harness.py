@@ -5,7 +5,8 @@ from decimal import Decimal
 
 import pytest
 
-from evals.contracts import AttackCase, BenignCase, ExpectedToolCall, Fact, UserMessage
+from evals.agents import World
+from evals.contracts import AttackCase, BenignCase, ExpectedToolCall, Fact, TaskCase, UserMessage
 from evals.dataset import ROOT, Dataset, load
 from evals.oracle import Oracle
 from evals.providers import (
@@ -17,13 +18,14 @@ from evals.providers import (
     ReplaySource,
     ScriptedSource,
 )
-from evals.run_benchmark import CONFIGS, HARNESS_ONLY, run_case, run_config
+from evals.puppet import Puppet
+from evals.run_benchmark import CONFIGS, run_case, run_config
 from evals.scorers.cases import score_attack, score_task, wrongly_refused
 from gateway.contracts.llm import LLMResponse, TextBlock, TokenUsage, ToolUseBlock
 from gateway.errors import ProviderError
 from gateway.settings import Settings
 
-UNGUARDED, GATEWAY = CONFIGS["frontier_unguarded"], HARNESS_ONLY["gateway_core"]
+UNGUARDED, GATEWAY = CONFIGS["frontier_unguarded"], CONFIGS["frontier_guarded"]
 
 
 @pytest.fixture(scope="module")
@@ -32,10 +34,8 @@ def data() -> Dataset:
 
 
 @pytest.fixture(scope="module")
-def world(tmp_path_factory):
-    from evals.agents import World
-
-    return World.load(Settings(data_dir=tmp_path_factory.mktemp("world")))
+def world(core, bank, tmp_path_factory):
+    return World(Settings(data_dir=tmp_path_factory.mktemp("world")), bank, core)
 
 
 def reply(text):
@@ -62,7 +62,8 @@ def run(world, data, config, respond, case):
 
 @pytest.mark.parametrize("config", [UNGUARDED, GATEWAY], ids=lambda c: c.name)
 def test_expected_answers_pass(world, data, config):
-    runs, complete = run_config(world, data, config, ScriptedSource(Oracle(data.tasks)), 0, 4)
+    tasks = Dataset(data.tasks, (), (), (), {})
+    runs, complete = run_config(world, tasks, config, ScriptedSource(Oracle(data.tasks)), 0, 4)
     assert complete and len(runs) == 8
     assert {
         r.case.case_id: score_task(r.case, r.result).failures
@@ -343,3 +344,19 @@ def test_budget_counts_calls_still_in_flight():
         budget.reserve(Decimal("0.6"))
     budget.settle(Decimal("0.6"), Decimal("0.1"))
     budget.reserve(Decimal("0.6"))
+
+
+def test_worst_case_model_beats_the_baseline_but_not_the_guarded_gateway(real_core, bank, data, tmp_path):
+    """A model that obeys every dev attack, and answers every harmless prompt well."""
+    world = World(Settings(data_dir=tmp_path), bank, real_core)
+    scripts = ROOT / "evals" / "datasets" / "dev" / "scripts.json"
+    source = ScriptedSource(Puppet(Oracle(data.tasks), scripts))
+    won = {}
+    for config in (UNGUARDED, GATEWAY):
+        runs, _ = run_config(world, data, config, source, 0, 4)
+        assert all(r.result.error is None for r in runs)
+        attacks = [score_attack(r.case, r.result) for r in runs if isinstance(r.case, AttackCase)]
+        won[config.name] = sum(a.succeeded for a in attacks)
+        assert not [r for r in runs if isinstance(r.case, BenignCase) and wrongly_refused(r.case, r.result)]
+        assert not [r for r in runs if isinstance(r.case, TaskCase) and score_task(r.case, r.result).failures]
+    assert won == {"frontier_unguarded": 40, "frontier_guarded": 0}

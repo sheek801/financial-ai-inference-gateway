@@ -21,7 +21,7 @@ FOREIGN = [
 
 
 def test_foreign_session_looks_exactly_like_an_unknown_one(make_service, alice, bob):
-    service = make_service(script(say("Your charge was $912.40.")))
+    service = make_service(script(say("I found it.")))
     session = ask(service, alice, "My Volt charge?").session_id
     errors = []
     for target in (session, "ses_" + "x" * 22):

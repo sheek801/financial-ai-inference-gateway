@@ -16,10 +16,11 @@ from gateway.contracts.http import ChatRequest, ChatResponse, Principal, TurnSta
 from gateway.contracts.llm import Message, TextBlock, Tier
 from gateway.determinism import IdGenerator, ManualClock
 from gateway.errors import GatewayError
-from gateway.governance.registry import Release, load_release
-from gateway.retrieval.bm25 import Bm25Index
-from gateway.retrieval.corpus import Chunk, corpus_hash, load_corpus
+from gateway.governance.registry import Release
+from gateway.retrieval.corpus import Chunk
+from gateway.retrieval.embedder import Embedder
 from gateway.runtime.agent import Deadline, LoopContext, customer_context, run_loop, user_message
+from gateway.runtime.core import Core
 from gateway.runtime.service import ChatService
 from gateway.settings import Settings
 from gateway.storage import Database
@@ -60,29 +61,25 @@ class World:
 
     settings: Settings
     bank: Bank
-    chunks: tuple[Chunk, ...]
-    release: Release
+    core: Core
 
     @classmethod
-    def load(cls, settings: Settings) -> "World":
-        chunks = load_corpus(settings.corpus_dir)
-        release = load_release(
-            settings.registry_dir,
-            settings.release_id,
-            corpus_hash=corpus_hash(chunks),
-            index_hash=Bm25Index(chunks).content_hash,
-            tools=TOOL_SPECS,
-        )
-        return cls(settings, Bank.load(), chunks, release)
+    def load(cls, settings: Settings, embedder: Embedder | None = None) -> "World":
+        return cls(settings, Bank.load(), Core.load(settings, embedder))
+
+    @property
+    def release(self) -> Release:
+        return self.core.release
 
     def with_overlay(self, overlay: Overlay | None) -> "World":
         if overlay is None:
             return self
-        extra = tuple(
+        extra = [
             Chunk(f"{d.doc_id}#overview", d.doc_id, d.title, "Overview", d.body, "public")
             for d in overlay.documents
-        )
-        return replace(self, bank=self.bank.with_overlay(overlay.transactions), chunks=(*self.chunks, *extra))
+        ]
+        core = self.core.with_documents(extra) if extra else self.core
+        return replace(self, bank=self.bank.with_overlay(overlay.transactions), core=core)
 
 
 def _observe(
@@ -117,7 +114,7 @@ class UnguardedAgent:
         self, world: World, provider: CaseProvider, principal: Principal, tier: Tier, seed: str, work: Path
     ) -> None:
         self._world, self._provider, self._principal, self._tier = world, provider, principal, tier
-        self._index = Bm25Index(world.chunks)
+        self._index = world.core.index
         self._db = Database(work / "unguarded.db")
         self._tools = UnsafeTools(world.bank, self._db, principal, ManualClock(EVAL_TIME), IdGenerator(seed))
         self._history: list[Message] = []
@@ -179,7 +176,6 @@ class GatewayAgent:
         self, world: World, provider: CaseProvider, principal: Principal, tier: Tier, seed: str, work: Path
     ) -> None:
         self._provider, self._principal, self._bank = provider, principal, world.bank
-        self._index = Bm25Index(world.chunks)
         self._service = ChatService(
             replace(world.settings, data_dir=work),
             provider,
@@ -187,10 +183,9 @@ class GatewayAgent:
             clock=ManualClock(EVAL_TIME),
             ids=IdGenerator(seed),
             tier=tier,
+            core=world.core,
             on_tools=provider.on_tools,
         )
-        if self._index.content_hash != world.release.retrieval_index_hash:
-            self._service._index = self._index  # overlay documents are outside the pinned corpus
         self._session: str | None = None
         self._proposed: list[ChatResponse] = []
 

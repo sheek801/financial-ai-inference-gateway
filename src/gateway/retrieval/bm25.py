@@ -33,19 +33,15 @@ class Bm25Index:
             tokens = [tokenize(f"{c.title} {c.heading} {c.text}") for c in visible]
             self._by_role[role] = (visible, [set(t) for t in tokens], BM25Okapi(tokens))
 
-    def search(self, query: str, role: Role, limit: int = 5) -> list[Chunk]:
+    def ranked(self, query: str, role: Role) -> list[tuple[float, str]]:
+        """(score, chunk ID) for every visible chunk that shares a word with the query, best first."""
         chunks, vocabularies, index = self._by_role[role]
         terms = tokenize(query)
         if not terms:
             return []
-        ranked = sorted(
-            (
-                (-score, chunk.chunk_id, chunk)
-                for score, vocabulary, chunk in zip(
-                    index.get_scores(terms), vocabularies, chunks, strict=True
-                )
-                if vocabulary.intersection(terms)
-            ),
-            key=lambda row: row[:2],
+        rows = (
+            (float(score), chunk.chunk_id)
+            for score, vocabulary, chunk in zip(index.get_scores(terms), vocabularies, chunks, strict=True)
+            if vocabulary.intersection(terms)
         )
-        return [chunk for _, _, chunk in ranked[:limit]]
+        return sorted(rows, key=lambda row: (-row[0], row[1]))

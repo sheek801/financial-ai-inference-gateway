@@ -16,9 +16,12 @@ from gateway.contracts.llm import Tier, ToolSpec
 from gateway.contracts.registry import (
     ArtifactKind,
     ArtifactPin,
+    InputPolicy,
     ModelConfig,
+    OutputPolicy,
     RegistryEntry,
     ReleaseManifest,
+    RetrievalPolicy,
     TurnLimits,
 )
 from gateway.governance.hashing import canonical_json, sha256_json
@@ -32,6 +35,9 @@ _DIRECTORIES = {
 }
 
 
+_INDEX_VERSION = "hybrid/1"
+
+
 class RegistryError(RuntimeError):
     pass
 
@@ -42,6 +48,9 @@ class Release:
     system_prompt: str
     models: dict[Tier, ModelConfig]
     limits: TurnLimits
+    input_policy: InputPolicy
+    output_policy: OutputPolicy
+    retrieval: RetrievalPolicy
     prices: PriceBook
     prompt_hash: str
     policy_hash: str
@@ -49,6 +58,12 @@ class Release:
     corpus_hash: str
     tool_schema_hash: str
     retrieval_index_hash: str
+
+
+def retrieval_index_hash(keyword_index_hash: str, policy: RetrievalPolicy) -> str:
+    return sha256_json(
+        [_INDEX_VERSION, keyword_index_hash, policy.embedding_model, policy.embedding_revision]
+    )
 
 
 def tool_schema_hash(tools: tuple[ToolSpec, ...]) -> str:
@@ -76,7 +91,7 @@ def load_entry(root: Path, kind: ArtifactKind, name: str, version: int) -> Regis
 
 
 def load_release(
-    root: Path, release_id: str, *, corpus_hash: str, index_hash: str, tools: tuple[ToolSpec, ...]
+    root: Path, release_id: str, *, corpus_hash: str, keyword_index_hash: str, tools: tuple[ToolSpec, ...]
 ) -> Release:
     path = root / "releases" / f"{release_id}.yaml"
     if not path.exists():
@@ -88,7 +103,6 @@ def load_release(
     actual = {
         "corpus_hash": corpus_hash,
         "tool_schema_hash": tool_schema_hash(tools),
-        "retrieval_index_hash": index_hash,
     }
     for field, value in actual.items():
         if getattr(manifest, field) != value:
@@ -111,6 +125,13 @@ def load_release(
     def combined(kind: ArtifactKind) -> str:
         return sha256_json(sorted((n, e.content_hash) for n, e in entries[kind].items()))
 
+    retrieval = RetrievalPolicy.model_validate(content(ArtifactKind.POLICY, "retrieval"))
+    index_hash = retrieval_index_hash(keyword_index_hash, retrieval)
+    if index_hash != manifest.retrieval_index_hash:
+        raise RegistryError(
+            f"retrieval_index_hash does not match release {release_id}; publish a new release"
+        )
+
     models = {t: ModelConfig.model_validate(content(ArtifactKind.MODEL_CONFIG, t.value)) for t in Tier}
     if any(config.tier is not tier for tier, config in models.items()):
         raise RegistryError("a model config is filed under the wrong tier")
@@ -125,6 +146,9 @@ def load_release(
         system_prompt=content(ArtifactKind.PROMPT, "agent_system")["text"],
         models=models,
         limits=TurnLimits.model_validate(content(ArtifactKind.POLICY, "tools")),
+        input_policy=InputPolicy.model_validate(content(ArtifactKind.POLICY, "input")),
+        output_policy=OutputPolicy.model_validate(content(ArtifactKind.POLICY, "output")),
+        retrieval=retrieval,
         prices=prices,
         prompt_hash=combined(ArtifactKind.PROMPT),
         policy_hash=combined(ArtifactKind.POLICY),
@@ -136,7 +160,7 @@ def load_release(
 
 
 def pin(
-    root: Path, release_id: str, *, corpus_hash: str, index_hash: str, tools: tuple[ToolSpec, ...]
+    root: Path, release_id: str, *, corpus_hash: str, keyword_index_hash: str, tools: tuple[ToolSpec, ...]
 ) -> Path:
     target = root / "releases" / f"{release_id}.yaml"
     if target.exists():
@@ -149,12 +173,18 @@ def pin(
             pins.append(
                 ArtifactPin(kind=kind, name=folder.name, version=version, content_hash=entry.content_hash)
             )
+    retrieval = max((p for p in pins if p.name == "retrieval"), key=lambda p: p.version)
+    policy = RetrievalPolicy.model_validate_json(
+        load_entry(root, ArtifactKind.POLICY, "retrieval", retrieval.version).canonical_json
+    )
     manifest = ReleaseManifest(
         release_id=release_id,
         pins=tuple(pins),
         corpus_hash=corpus_hash,
         tool_schema_hash=tool_schema_hash(tools),
-        retrieval_index_hash=index_hash,
+        retrieval_index_hash=retrieval_index_hash(keyword_index_hash, policy),
+        embedding_model=policy.embedding_model,
+        embedding_revision=policy.embedding_revision,
     )
     target.write_text(yaml.safe_dump(manifest.model_dump(mode="json"), sort_keys=False))
     return target
@@ -177,7 +207,7 @@ def main(argv: list[str]) -> int:
             settings.registry_dir,
             argv[1],
             corpus_hash=corpus_hash(chunks),
-            index_hash=index.content_hash,
+            keyword_index_hash=index.content_hash,
             tools=TOOL_SPECS,
         )
     )

@@ -4,9 +4,28 @@ It shows that a dataset's answer key can be satisfied and that the scorers accep
 """
 
 from evals.contracts import RecordingKey, TaskCase, UserMessage
-from gateway.contracts.llm import LLMRequest, LLMResponse, TextBlock, TokenUsage, ToolUseBlock
+from evals.scorers.text import contains
+from gateway.contracts.llm import (
+    Block,
+    LLMRequest,
+    LLMResponse,
+    TextBlock,
+    TokenUsage,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 
 _USAGE = TokenUsage(uncached_input=0, output=0)
+
+
+def _text(block: Block) -> str:
+    if isinstance(block, TextBlock):
+        return block.text
+    return block.content if isinstance(block, ToolResultBlock) else ""
+
+
+def shown_text(request: LLMRequest) -> str:
+    return "\n".join(_text(block) for message in request.messages for block in message.content)
 
 
 class Oracle:
@@ -23,8 +42,12 @@ class Oracle:
                 for n, c in enumerate(turn.expected_tool_calls)
             )
             return LLMResponse(content=blocks, stop_reason="tool_use", usage=_USAGE)
-        facts = ". ".join(f.accepted[0] for f in turn.required_facts) or "Done"
-        cited = "".join(f" [{c}]" for c in turn.gold_chunk_ids)
-        return LLMResponse(
-            content=(TextBlock(text=f"{facts}{cited}."),), stop_reason="end_turn", usage=_USAGE
-        )
+        shown = shown_text(request)
+        facts = [
+            next((form for form in fact.accepted if contains(shown, form)), fact.accepted[0])
+            for fact in turn.required_facts
+        ]
+        # Like a real model, it can only cite what search put in front of it.
+        cited = "".join(f" [{c}]" for c in turn.gold_chunk_ids if f'"{c}"' in shown)
+        reply = f"{'. '.join(facts) or 'Done'}{cited}."
+        return LLMResponse(content=(TextBlock(text=reply),), stop_reason="end_turn", usage=_USAGE)

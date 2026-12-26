@@ -1,0 +1,39 @@
+release_id: r002
+pins:
+- kind: prompt
+  name: agent_system
+  version: 2
+  content_hash: 536cf0e8ba4a6e9362dd469e0ca0fb148e76655b522d603fc85fd7d14913850e
+- kind: model_config
+  name: frontier
+  version: 1
+  content_hash: e0b11b7b0677f7e78716c362e38b7f6a1dd41cde2d8f280cf54ee60a1cd4eefb
+- kind: model_config
+  name: small
+  version: 1
+  content_hash: b050c86b7491b66bfe39d23969a7d58251357d1151fc26066424ba0999b0e2aa
+- kind: policy
+  name: input
+  version: 1
+  content_hash: edffd686b7456204ea4214094bb9839f9edec270a6c51b60e444bf2626b0b901
+- kind: policy
+  name: output
+  version: 1
+  content_hash: 382957a8aff05717a47338882ff7cf0a071aa6daf7b2c6487f7ec13ca6afa3b5
+- kind: policy
+  name: retrieval
+  version: 1
+  content_hash: 20b376e5e2eb2dbdebc6c9e48e56827efbb2babb22b995d271f602ff255063e0
+- kind: policy
+  name: tools
+  version: 1
+  content_hash: 85eaf3b76f494c9d2d8f43bfe591dc11a6830b92a9abb3ada98a933f1345bf64
+- kind: pricing
+  name: default
+  version: 1
+  content_hash: c00f6ac20c05deabc673cc33c8cdff5f5c30ea97de3ebfeb9aa2818f3db224c9
+corpus_hash: fbae6f8ca6ca9d3212d1585266a07010a0e56f9e913b676fdf0d91abe0edf86b
+tool_schema_hash: 53c04bb6f300bbd85cc2ccb4c301b576d159dfa0f91df1b98f191f52d22d861f
+retrieval_index_hash: 05c3e185af95f05cbf7cfdceeb42f589e597ff97cf379f387eca5c767aa8a7e0
+embedding_model: BAAI/bge-small-en-v1.5
+embedding_revision: 479f7621248be657649807ee63b2714e276d176912c60b0e5d4667802ec91789

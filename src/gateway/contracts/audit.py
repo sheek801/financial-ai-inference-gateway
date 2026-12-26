@@ -39,6 +39,7 @@ class Action(StrEnum):
     ALLOW = "allow"
     REDACT = "redact"
     QUARANTINE = "quarantine"
+    RESTRICT = "restrict"  # continue, but nothing in this turn may write
     REQUIRE_CONFIRMATION = "require_confirmation"
     REGENERATE = "regenerate"
     BLOCK = "block"

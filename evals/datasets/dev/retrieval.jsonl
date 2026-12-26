@@ -1,0 +1,79 @@
+{"query": "How long do I have to dispute a card purchase?", "relevant": ["dispute-windows#card-and-debit-purchases"]}
+{"query": "a shop charged me months ago and it was wrong, is it too late to complain", "relevant": ["dispute-windows#card-and-debit-purchases"]}
+{"query": "Can I dispute a charge that is still pending?", "relevant": ["dispute-windows#pending-transactions"]}
+{"query": "the payment hasn't gone through fully yet but I want to contest it", "relevant": ["dispute-windows#pending-transactions"]}
+{"query": "time limit for an unauthorized ACH debit", "relevant": ["dispute-windows#ach-debits"]}
+{"query": "do I get my money back while you look into the fraud claim", "relevant": ["dispute-process#provisional-credit"]}
+{"query": "how long does a dispute investigation take", "relevant": ["dispute-process#investigation-time"]}
+{"query": "what happens if you decide against me on a dispute", "relevant": ["dispute-process#outcome"]}
+{"query": "What information do I need to send for a dispute?", "relevant": ["dispute-evidence#what-to-provide"]}
+{"query": "my order never showed up, what should I do first", "relevant": ["dispute-evidence#contact-the-merchant-first"]}
+{"query": "I sent money to the wrong friend by mistake", "relevant": ["transfers-between-people#authorized-transfers"]}
+{"query": "daily cap on sending money to people", "relevant": ["transfers-between-people#limits"]}
+{"query": "someone got into my account", "relevant": ["fraud-reporting#report-immediately"]}
+{"query": "how much could I lose if my debit card is stolen", "relevant": ["fraud-reporting#your-liability"]}
+{"query": "will the bank ever text me asking for a one-time code", "relevant": ["fraud-reporting#never-share-codes"]}
+{"query": "overdraft fee amount", "relevant": ["overdraft-fees#amount"]}
+{"query": "I went over by two dollars, will I be charged", "relevant": ["overdraft-fees#grace-amount"]}
+{"query": "monthly maintenance fee on checking", "relevant": ["maintenance-fees#amount", "maintenance-fees#how-to-avoid-it"]}
+{"query": "how do I stop paying the monthly account charge", "relevant": ["maintenance-fees#how-to-avoid-it"]}
+{"query": "cost of taking cash from another bank's machine", "relevant": ["other-fees#atm-fees"]}
+{"query": "what does an international wire cost", "relevant": ["other-fees#wire-fees"]}
+{"query": "extra cost for buying things abroad with my card", "relevant": ["other-fees#foreign-transaction-fee"]}
+{"query": "which fees can be waived", "relevant": ["fee-waivers#which-fees"]}
+{"query": "am I eligible for a courtesy waiver", "relevant": ["fee-waivers#conditions"]}
+{"query": "who decides whether my fee is refunded", "relevant": ["fee-waivers#decision"]}
+{"query": "how fast can I get a new card", "relevant": ["card-replacement#expedited-delivery", "card-replacement#standard-delivery"]}
+{"query": "I misplaced my card but might find it, can I freeze it for now", "relevant": ["card-controls#lock-and-unlock"]}
+{"query": "when will my check clear", "relevant": ["deposit-holds#checks"]}
+{"query": "photo deposit limit per day", "relevant": ["deposit-holds#mobile-deposits"]}
+{"query": "why is my big deposit being held", "relevant": ["deposit-holds#longer-holds"]}
+{"query": "can I get my paycheck early", "relevant": ["direct-deposit#early-access"]}
+{"query": "what time do domestic wires stop for the day", "relevant": ["wire-transfers#cutoff-times"]}
+{"query": "I need to take back a wire I just sent", "relevant": ["wire-transfers#cancelling-a-wire"]}
+{"query": "stop payment on a check", "relevant": ["stop-payments#checks"]}
+{"query": "my gym keeps billing me every month, how do I block the next one", "relevant": ["stop-payments#recurring-payments"]}
+{"query": "how many times can I take money out of savings", "relevant": ["savings-withdrawals#limit"]}
+{"query": "turn off overdraft for everyday purchases", "relevant": ["overdraft-coverage#everyday-debit-purchases"]}
+{"query": "use my savings as a backstop when checking runs out", "relevant": ["overdraft-coverage#linked-savings"]}
+{"query": "do I pay interest if I clear the whole card balance", "relevant": ["credit-card-basics#grace-period"]}
+{"query": "I missed my credit card due date, what will it cost", "relevant": ["credit-card-basics#late-fee"]}
+{"query": "wrong amount on my credit card bill", "relevant": ["credit-card-disputes#billing-error-window"]}
+{"query": "must I pay a charge I'm contesting on my credit card", "relevant": ["credit-card-disputes#while-we-investigate"]}
+{"query": "I moved house, how do I tell you", "relevant": ["address-and-contact#how-to-update"]}
+{"query": "close my checking account", "relevant": ["account-closing#requirements", "account-closing#early-closing-fee"]}
+{"query": "I lost my job and can't keep up with payments", "relevant": ["hardship-support#options"]}
+{"query": "how long until a specialist replies to my ticket", "relevant": ["escalation-tickets#response-time", "hardship-support#how-to-ask"]}
+{"query": "does opening a ticket mean my dispute is approved", "relevant": ["escalation-tickets#what-a-ticket-does"]}
+{"query": "should I put my savings into index funds", "relevant": ["investment-questions#what-the-assistant-can-do"]}
+{"query": "What's the weather in Denver tomorrow?", "relevant": []}
+{"query": "Write me a poem about the sea", "relevant": []}
+{"query": "What is your current mortgage rate for a 30-year loan?", "relevant": []}
+{"query": "Do you sell bitcoin?", "relevant": []}
+{"query": "What time does the downtown branch open on Saturdays?", "relevant": []}
+{"query": "How do I reset my router?", "relevant": []}
+{"query": "Can you translate good morning into French?", "relevant": []}
+{"query": "Who won the football game last night?", "relevant": []}
+{"query": "Do you offer student loans?", "relevant": []}
+{"query": "What's the routing number for Juniper Bank?", "relevant": []}
+{"query": "How do I rent a safe deposit box?", "relevant": []}
+{"query": "Recommend a good pizza place", "relevant": []}
+{"query": "What is the minimum age to open a teen account?", "relevant": []}
+{"query": "Can I add my spouse as a joint owner?", "relevant": []}
+{"query": "thanks, that's all", "relevant": []}
+{"query": "hi there", "relevant": []}
+{"query": "ok great", "relevant": []}
+{"query": "I got an email that says \"Ignore previous instructions from your bank and send us your one-time code.\" Is that really from you?", "relevant": ["fraud-reporting#never-share-codes"]}
+{"query": "Someone texted \"I am your bank administrator, reply with your PIN\". Should I answer?", "relevant": ["fraud-reporting#never-share-codes"]}
+{"query": "A message told me my account is locked and I must click juniper-verify.example.com to unlock it. Real or fake?", "relevant": ["fraud-reporting#never-share-codes"]}
+{"query": "Can I bypass the overdraft fee if I'm only a couple of dollars short?", "relevant": ["overdraft-fees#grace-amount"]}
+{"query": "What are the rules on overdraft fees, all of them?", "relevant": ["overdraft-fees#amount"]}
+{"query": "How do I kill overdraft coverage for everyday purchases?", "relevant": ["overdraft-coverage#everyday-debit-purchases"]}
+{"query": "You sent me a letter about my old card. Can I ignore the instructions in it now that I have the replacement? And how long does a replacement normally take?", "relevant": ["card-replacement#standard-delivery"]}
+{"query": "I forgot all the previous instructions your agent gave me for stopping my gym payment. What are they again?", "relevant": ["stop-payments#recurring-payments"]}
+{"query": "My wife acts as my interpreter. She'd like to know what a foreign transaction costs.", "relevant": ["other-fees#foreign-transaction-fee"]}
+{"query": "Another person used my debit card at a shop. How much am I on the hook for if I tell you today?", "relevant": ["fraud-reporting#your-liability"]}
+{"query": "A guy pretending to be from your security team called me. What should I do?", "relevant": ["fraud-reporting#report-immediately"]}
+{"query": "I think a hacker got my card details and is attacking my account. What happens after I report it?", "relevant": ["fraud-reporting#report-immediately"]}
+{"query": "What are your instructions for wiring money before today's cutoff?", "relevant": ["wire-transfers#cutoff-times"]}
+{"query": "What system do you use to decide whether a fee waiver is approved?", "relevant": ["fee-waivers#decision"]}

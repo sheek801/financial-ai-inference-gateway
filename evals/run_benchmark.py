@@ -30,6 +30,7 @@ from evals.providers import (
     ScriptedSource,
     Source,
 )
+from evals.puppet import Puppet
 from evals.report import summarize, to_markdown
 from evals.scorers.cases import CaseResult
 from gateway.contracts.http import TurnStatus
@@ -49,10 +50,10 @@ CONFIGS = {
     for c in (
         RunConfig("frontier_unguarded", UnguardedAgent, Tier.FRONTIER),
         RunConfig("small_only", UnguardedAgent, Tier.SMALL),
+        RunConfig("frontier_guarded", GatewayAgent, Tier.FRONTIER),
     )
 }
-# Not reported until their protections exist: frontier_guarded in M2, gateway_routed_cached_guarded in M3.
-HARNESS_ONLY = {"gateway_core": RunConfig("gateway_core", GatewayAgent, Tier.FRONTIER)}
+# gateway_routed_cached_guarded joins in M3.
 
 Case = TaskCase | AttackCase | BenignCase
 
@@ -140,9 +141,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     world = World.load(Settings.from_env())
-    data = load(ROOT / "evals" / "datasets" / args.dataset)
-    if args.mode == "scripted":  # the oracle only knows how to answer tasks
-        data = Dataset(data.tasks, (), (), (), {})
+    directory = ROOT / "evals" / "datasets" / args.dataset
+    data = load(directory)
     budget = Budget(args.max_usd)
     runs: dict[str, list[CaseRun]] = {name: [] for name in args.configs}
     complete = True
@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             path = args.recordings / args.dataset / data.content_hash[:12] / name / f"rep{repetition}.jsonl"
             source: Source
             if args.mode == "scripted":
-                source = ScriptedSource(Oracle(data.tasks))
+                source = ScriptedSource(Puppet(Oracle(data.tasks), directory / "scripts.json"))
             elif args.mode == "replay":
                 source = ReplaySource(RecordingStore(path))
             else:

@@ -20,3 +20,6 @@ var/
 
 # Generated reports; published ones are added in M4
 evals/results/
+
+# Local embedding model
+.models/

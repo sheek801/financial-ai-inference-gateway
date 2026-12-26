@@ -18,6 +18,10 @@ class Chunk:
     text: str
     audience: str
 
+    @property
+    def full_text(self) -> str:
+        return f"{self.title}. {self.heading}. {self.text}"
+
     def visible_to(self, role: Role) -> bool:
         return self.audience == "public" or role is Role.OPS_AGENT
 

@@ -16,13 +16,13 @@ from gateway.determinism import Clock, IdGenerator, SystemClock
 from gateway.errors import GatewayError
 from gateway.governance.audit import AuditLog, TurnTrace
 from gateway.governance.hashing import keyed_hash
-from gateway.governance.registry import Release, load_release
+from gateway.governance.registry import Release
 from gateway.guardrails.pii import redact
+from gateway.guardrails.turn import TurnGuard
 from gateway.guardrails.vault import Vault
 from gateway.providers.base import Provider
-from gateway.retrieval.bm25 import Bm25Index
-from gateway.retrieval.corpus import corpus_hash, load_corpus
 from gateway.runtime.agent import Deadline, LoopContext, ToolObserver, customer_context
+from gateway.runtime.core import Core
 from gateway.runtime.graph import SessionGraph, TurnContext, note
 from gateway.runtime.idempotency import Claim, Idempotency, Replayed
 from gateway.runtime.sanitize import ReplySanitizer
@@ -54,6 +54,7 @@ class _Request:
     turn_id: str | None = None
     action_id: str | None = None  # set once the action is found
     tools: TurnTools | None = None
+    guard: TurnGuard | None = None
 
 
 class ChatService:
@@ -66,6 +67,7 @@ class ChatService:
         clock: Clock | None = None,
         ids: IdGenerator | None = None,
         tier: Tier = Tier.FRONTIER,
+        core: Core | None = None,
         on_tools: ToolObserver | None = None,
     ) -> None:
         self._lock = DataDirLock(settings.data_dir)
@@ -75,15 +77,8 @@ class ChatService:
         self._clock = clock or SystemClock()
         self._ids = ids or IdGenerator()
         self._tier = tier  # the router replaces this in M3
-        chunks = load_corpus(settings.corpus_dir)
-        self._index = Bm25Index(chunks)
-        self.release: Release = load_release(
-            settings.registry_dir,
-            settings.release_id,
-            corpus_hash=corpus_hash(chunks),
-            index_hash=self._index.content_hash,
-            tools=TOOL_SPECS,
-        )
+        self._core = core or Core.load(settings)
+        self.release: Release = self._core.release
         self._app_version = app_version()
         self._hash_key = settings.hash_key()
         self.db = Database(settings.data_dir / "gateway.db")
@@ -207,6 +202,10 @@ class ChatService:
         with self.db.tx() as conn:
             self._actions.supersede(conn, session_id)
 
+        guard = TurnGuard(
+            self._core.screener, lambda text: keyed_hash(self._hash_key, text), session.withheld
+        )
+        req.guard = guard
         limits = self.release.limits
         req.tools = TurnTools(
             bank=self._bank,
@@ -218,11 +217,14 @@ class ChatService:
             resolve_account=lambda ref: self._resolve_account(session_id, ref),
             hash_key=self._hash_key,
             max_result_bytes=limits.max_tool_result_bytes,
+            guard=guard,
         )
         sanitizer = ReplySanitizer(self._ids)
         turn = TurnContext(
             principal=principal,
-            index=self._index,
+            index=self._core.index,
+            guard=guard,
+            output_guard=self._core.output_guard,
             tools=req.tools,
             loop=LoopContext(
                 provider=self._provider,
@@ -262,8 +264,8 @@ class ChatService:
             if staged:
                 self._actions.publish(conn, staged)
             conn.execute(
-                "UPDATE sessions SET checkpoint_id=?, notes='[]' WHERE session_id=?",
-                (checkpoint_id, session_id),
+                "UPDATE sessions SET checkpoint_id=?, notes='[]', withheld=? WHERE session_id=?",
+                (checkpoint_id, json.dumps(sorted(guard.known)), session_id),
             )
             self._finish(conn, req, claim, record, response)
         return response
@@ -384,7 +386,11 @@ class ChatService:
     ) -> AuditRecord:
         trace, release = req.trace, self.release
         calls = tuple(trace.llm_calls)
-        verdicts = (*trace.verdicts, *(req.tools.verdicts if req.tools else ()))
+        verdicts = (
+            *trace.verdicts,
+            *(req.guard.verdicts if req.guard else ()),
+            *(req.tools.verdicts if req.tools else ()),
+        )
         return AuditRecord(
             trace_id=trace.trace_id,
             turn_id=req.turn_id,

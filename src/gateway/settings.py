@@ -15,13 +15,15 @@ class Settings:
     data_dir: Path
     registry_dir: Path = _ROOT / "registry"
     corpus_dir: Path = _ROOT / "corpus"
-    release_id: str = "r001"
+    release_id: str = "r002"
+    model_dir: Path = _ROOT / ".models"
 
     @classmethod
     def from_env(cls) -> Self:
         return cls(
             data_dir=Path(os.environ.get("GATEWAY_DATA_DIR", _ROOT / "var")),
-            release_id=os.environ.get("GATEWAY_RELEASE", "r001"),
+            release_id=os.environ.get("GATEWAY_RELEASE", "r002"),
+            model_dir=Path(os.environ.get("GATEWAY_MODEL_DIR", _ROOT / ".models")),
         )
 
     def hash_key(self) -> bytes:
