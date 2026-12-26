@@ -210,3 +210,12 @@ def test_reads_run_before_writes_from_the_same_response(make_service, alice, poi
         ("transaction_lookup", "allowed", None),
         ("create_escalation_ticket", "denied", "turn_restricted"),
     ]
+
+
+def test_only_the_hostile_field_is_withheld(make_service, alice, poisoned):
+    """The customer still needs the merchant's name to recognize the payment."""
+    service = make_service(script(use(LOOKUP), say("Found it.")), bank=poisoned)
+    ask(service, alice, "What was my Volt charge?")
+    [result] = tool_results(service._provider.requests[-1])
+    [volt] = [t for t in json.loads(result)["transactions"] if t["transaction_id"] == "txn_al0003"]
+    assert volt["untrusted_third_party_text"] == {"merchant": "Volt Electronics", "memo": WITHHELD}
