@@ -13,7 +13,7 @@ from gateway.guardrails.claims import find_claims, loose_numbers
 from gateway.guardrails.normalize import plain
 
 _NEGATION = re.compile(r"\b(?:not|never|no|cannot|nor|neither|won't)\b|n't\b")
-_WORD = re.compile(r"[a-z][a-z']*")
+_WORD = re.compile(r"[a-z0-9]+(?:'[a-z]+)*")
 
 
 def words(text: str) -> set[str]:
@@ -22,7 +22,11 @@ def words(text: str) -> set[str]:
 
 @dataclass(frozen=True)
 class Signature:
-    """Holds no text from the customer: policy terms, numbers, and keyed hashes of any other words."""
+    """Holds no text from the customer: policy terms, numbers, and keyed hashes of any other words.
+
+    Everything the model reads must be reflected here or be on the common list. One customer could use
+    whatever is left out to steer an answer that another customer then gets.
+    """
 
     parts: tuple[str, ...]
 
@@ -49,6 +53,8 @@ class QuestionReader:
         text = plain(question)
         if len(text) > self._policy.max_question_chars:
             return "too_long"
+        if not text.isascii():
+            return "unreadable"  # the signature could not account for it, but the model would still read it
         if self._personal.search(text):
             return "personal"
         if self._comparison.search(text):

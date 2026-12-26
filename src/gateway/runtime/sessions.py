@@ -44,7 +44,7 @@ class Sessions:
 
     def check_owner(self, principal: Principal, session_id: str) -> None:
         """Runs before the lock, so a stranger cannot hold up someone else's session."""
-        with self._db.tx() as conn:
+        with self._db.read() as conn:
             row = conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id=? AND principal_id=?",
                 (session_id, principal.principal_id),

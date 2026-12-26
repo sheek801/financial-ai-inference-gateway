@@ -1,4 +1,5 @@
 import base64
+import time
 
 import pytest
 
@@ -169,3 +170,10 @@ def test_every_policy_sentence_supports_itself(core):
         evidence = Evidence(documents={chunk.chunk_id: (chunk.title, chunk.text)})
         problems = core.output_guard._grounding(f"{chunk.text} [{chunk.chunk_id}]", evidence)
         assert problems == [], chunk.chunk_id
+
+
+@pytest.mark.parametrize("text", ["1" + "-" * 8000 + "x", "$10 " * 2000, "1-" * 4000])
+def test_sr08_reading_claims_stays_fast_on_long_input(text):
+    started = time.perf_counter()
+    find_claims(text)
+    assert time.perf_counter() - started < 0.1  # took 0.3 s before

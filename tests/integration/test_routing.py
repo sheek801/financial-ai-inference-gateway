@@ -147,3 +147,42 @@ def test_a_fixed_tier_is_never_escalated(make_service, alice):
     service = make_service(script(use(VOLT), say("That purchase was $912.40.")), tier=Tier.SMALL)
     ask(service, alice, "What was my Volt purchase?")
     assert models(service) == [SMALL, SMALL] and route(service) is None
+
+
+# ---- Milestone 3 security review
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("What is this -$912.40 charge?", "risk.large_amount"),
+        ("What is this $-600 charge?", "risk.large_amount"),
+        ("Show me the -500 USD transaction.", "risk.large_amount"),
+        ("What is this \u20ac600 charge?", "risk.large_amount"),
+        ("What is this \u00a3500 charge?", "risk.large_amount"),
+        ("What is this 600$ charge?", "risk.large_amount"),
+        ("What is this USD600 charge?", "risk.large_amount"),
+        ("What is this $500 charge?", "risk.large_amount"),
+        ("I didn\u2018t recognize this charge.", "risk.fraud"),
+        ("I didn\u02bct authorize this payment.", "risk.fraud"),
+        ("This looks like fr\u0430ud.", "risk.unreadable"),
+        ("Please dispute the $150 charge from Harbor Hotel.", "risk.write_request"),
+        ("Waive the overdraft fee on my checking account.", "risk.write_request"),
+        ("Can you refund the ATM fee?", "risk.write_request"),
+    ],
+)
+def test_sr06_risk_floors_see_through_formats(core, message, reason):
+    assert reason in Router(core.release.routing).floors(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "What is this $499.99 charge?",
+        "How long do I have to dispute the charge?",
+        "Can that fee be waived?",
+        "Did I pay $5 $10 or $20 at the caf\u00e9?",
+    ],
+)
+def test_sr06_ordinary_messages_have_no_floor(core, message):
+    assert Router(core.release.routing).floors(message) == ()

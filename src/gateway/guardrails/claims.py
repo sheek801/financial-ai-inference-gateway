@@ -48,10 +48,11 @@ _CURRENCIES = {
 _CURRENCY = {name: code for code, names in _CURRENCIES.items() for name in names}
 _SIGN = r"(?:(?<![\w.])([-+]))?"
 _MONEY_BEFORE = re.compile(
-    rf"{_SIGN}(\$|€|£|\b(?:usd|eur|gbp)\b)\s?(-?{_N}){_SCALE}(?:{_TO}[$€£]?({_N}){_SCALE})?"
+    rf"{_SIGN}(\$|€|£|\b(?:usd|eur|gbp)(?![a-z]))\s?(-?{_N}){_SCALE}(?:{_TO}[$€£]?({_N}){_SCALE})?"
 )
 _MONEY_AFTER = re.compile(
-    rf"{_SIGN}(?<![\w.,])({_N}){_SCALE}(?:{_TO}({_N}){_SCALE})?[\s-]?(usd|eur|gbp|dollar|buck|euro|pound|cent)s?\b"
+    rf"{_SIGN}(?<![\w.,])({_N}){_SCALE}(?:{_TO}({_N}){_SCALE})?"
+    r"(?:\s?([$€£])(?!\s?-?\d)|[\s-]?(usd|eur|gbp|dollar|buck|euro|pound|cent)s?\b)"
 )
 _YEAR = r"(?:,? ((?:19|20)\d\d)\b)?"
 _ISO = re.compile(r"\b((?:19|20)\d\d)-(\d\d)-(\d\d)\b")
@@ -60,7 +61,7 @@ _DAY_FIRST = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?(?: of)? ({_NAMES})\b{_Y
 _SLASHED = re.compile(r"\b(\d{1,2})/(\d{1,2})/((?:19|20)\d\d)\b")
 _PERCENT = re.compile(rf"{_SIGN}(?<![\w.,])({_N})\s?%?(?:{_TO}({_N}))?\s?(?:%|percent\b)")
 _DURATION = re.compile(
-    rf"(?<![\w.,$])({_N})(?:{_TO}({_N}))?[\s-]*(business|working|calendar|billing|statement)?[\s-]*"
+    rf"(?<![\w.,$])({_N})(?:{_TO}({_N}))?[\s-]*(?:(business|working|calendar|billing|statement)[\s-]*)?"
     r"(minute|hour|day|week|month|year|cycle)s?\b"
 )
 _DAYS_LEFT = re.compile(r'"days left":\s?(\d+)')
@@ -112,7 +113,7 @@ def _scan(text: str) -> Iterator[tuple[tuple[int, int], list[Claim]]]:
     for m in _MONEY_BEFORE.finditer(text):
         yield m.span(), _money(m[1], m[2], m[3], m[4], m[5], m[6])
     for m in _MONEY_AFTER.finditer(text):
-        yield m.span(), _money(m[1], m[6], m[2], m[3], m[4], m[5])
+        yield m.span(), _money(m[1], m[6] or m[7], m[2], m[3], m[4], m[5])
     for m in _ISO.finditer(text):
         yield m.span(), [Claim("date", (int(m[2]), int(m[3]), int(m[1])))]
     for m in _SLASHED.finditer(text):
@@ -142,16 +143,12 @@ def _read(text: str) -> tuple[set[Claim], set[Decimal]]:
     """Claims, and the numbers left over. Earlier patterns win where two overlap."""
     text = _plain(text)
     claims: set[Claim] = set()
-    taken: list[tuple[int, int]] = []
+    taken = bytearray(len(text))
     for (start, end), found in _scan(text):
-        if all(end <= s or start >= e for s, e in taken):
-            taken.append((start, end))
+        if not any(taken[start:end]):
+            taken[start:end] = b"\x01" * (end - start)
             claims.update(found)
-    loose = {
-        _number(m[0]).normalize()
-        for m in _NUMBER.finditer(text)
-        if all(m.end() <= s or m.start() >= e for s, e in taken)
-    }
+    loose = {_number(m[0]).normalize() for m in _NUMBER.finditer(text) if not any(taken[m.start() : m.end()])}
     return claims, loose
 
 

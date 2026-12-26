@@ -64,6 +64,13 @@ class Database:
             conn.close()
 
     @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        """For queries only. Unlike `tx`, it neither waits for writers nor holds them up."""
+        with self._connect() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+
+    @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")

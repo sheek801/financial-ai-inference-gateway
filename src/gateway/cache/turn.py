@@ -32,7 +32,7 @@ class TurnCache:
         if self._cache is None:
             return None
         self._question = self._cache.read(question)
-        with self._db.tx() as conn:
+        with self._db.read() as conn:
             self.decision, answer = self._cache.lookup(conn, self._space, self._question)
         return answer
 

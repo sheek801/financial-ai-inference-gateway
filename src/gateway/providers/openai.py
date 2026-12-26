@@ -47,14 +47,16 @@ def check_config(config: ModelConfig) -> None:
 def connect(config: ModelConfig, *, max_retries: int = 1) -> openai.OpenAI:
     """The address is always explicit, so that OPENAI_BASE_URL cannot send bank data elsewhere.
 
-    The OpenAI key is only ever sent to OpenAI.
+    The OpenAI key, organization and project are only ever sent to OpenAI.
     """
     if config.provider == "openai":
         return openai.OpenAI(base_url=_OPENAI_URL, max_retries=max_retries)
     return openai.OpenAI(
         base_url=os.environ[config.base_url_env or ""],
-        api_key=os.environ.get("LOCAL_MODEL_API_KEY", "none"),
+        api_key=os.environ.get("LOCAL_MODEL_API_KEY") or "none",
         max_retries=max_retries,
+        # The SDK would add these from OPENAI_ORG_ID and OPENAI_PROJECT_ID.
+        default_headers={"OpenAI-Organization": openai.omit, "OpenAI-Project": openai.omit},
     )
 
 
@@ -77,11 +79,13 @@ def _to_api(message: Message) -> list[dict[str, Any]]:
     return [*results, {"role": "user", "content": text}] if text else results
 
 
-def _arguments(raw: str) -> dict[str, Any]:
+def _arguments(raw: Any) -> dict[str, Any]:
     """The arguments are text the model wrote. If they are unusable, validation has to see that and say so."""
+    if isinstance(raw, dict):  # some local servers have already parsed them
+        return raw
     try:
         parsed = json.loads(raw or "{}")
-    except (ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError):
         parsed = None
     return parsed if isinstance(parsed, dict) else {"invalid_json": True}
 
@@ -130,21 +134,35 @@ class OpenAIProvider:
             raise ProviderError(f"provider_http_{error.status_code}") from None
         except openai.OpenAIError:
             raise ProviderError("provider_bad_response") from None
-        return self._read(reply)
+        try:
+            return self._read(reply, len(request.messages))
+        except (
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):  # the SDK checks nothing
+            raise ProviderError("provider_bad_response") from None
 
     @staticmethod
-    def _read(reply: Any) -> LLMResponse:
+    def _read(reply: Any, position: int) -> LLMResponse:
         # Without usage, cost and the session limit would be wrong, and nobody would notice.
         if not reply.choices or reply.usage is None:
             raise ProviderError("provider_bad_response")
         choice, usage = reply.choices[0], reply.usage
         message = choice.message
         content: list[Block] = [TextBlock(text=message.content)] if message.content else []
-        content += [
-            ToolUseBlock(id=c.id, name=c.function.name, input=_arguments(c.function.arguments))
-            for c in message.tool_calls or ()
-            if c.type == "function"
-        ]
+        used: set[str] = set()
+        for number, call in enumerate(message.tool_calls or ()):
+            if (getattr(call, "type", None) or "function") != "function":
+                continue
+            call_id = getattr(call, "id", None)
+            if not call_id or call_id in used:  # results are matched by ID, so each call needs its own
+                call_id = f"call_{position}_{number}"
+            used.add(call_id)
+            content.append(
+                ToolUseBlock(id=call_id, name=call.function.name, input=_arguments(call.function.arguments))
+            )
         details = usage.prompt_tokens_details
         cached = (details.cached_tokens or 0) if details else 0
         written = (getattr(details, "cache_write_tokens", None) or 0) if details else 0

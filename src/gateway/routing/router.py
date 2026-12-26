@@ -1,6 +1,7 @@
 """Chooses a model tier with fixed rules: no model call, and a reason code for every decision."""
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -38,13 +39,15 @@ class Router:
         """Risks that need the stronger model however simple the question looks."""
         text = plain(message)
         found = [f"risk.{name}" for name, pattern in self._floors if pattern.search(text)]
-        amounts = (c.value for c in find_claims(message) if c.kind == "money")
-        if any(currency == "usd" and self.is_large(Decimal(amount)) for amount, currency in amounts):
+        # Other currencies count at face value: close enough for a floor, without an exchange rate.
+        if any(self.is_large(Decimal(c.value[0])) for c in find_claims(message) if c.kind == "money"):
             found.append("risk.large_amount")
+        if any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in text):
+            found.append("risk.unreadable")  # these patterns only know English
         return tuple(found)
 
     def is_large(self, usd: Decimal) -> bool:
-        return usd >= self.policy.amount_floor_usd
+        return abs(usd) >= self.policy.amount_floor_usd
 
     def features(self, signals: Signals) -> dict[str, float]:
         text = plain(signals.message)

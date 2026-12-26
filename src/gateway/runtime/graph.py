@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import RunnableConfig
 
-from gateway.cache.admission import why_not_shareable
+from gateway.cache.admission import has_identifier, why_not_shareable
 from gateway.cache.question import QuestionReader
 from gateway.cache.turn import TurnCache
 from gateway.contracts.audit import Action, GuardrailStage, GuardrailVerdict, RouteDecision
@@ -143,6 +143,9 @@ def _screen(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
 def _use_chunks(ctx: TurnContext, found: Sequence[Chunk]) -> None:
     ctx.chunks = [c for c in clean_chunks(found) if not ctx.guard.withholds(c.full_text, "document")]
     ctx.trace.retrieved_doc_ids = tuple(dict.fromkeys(c.doc_id for c in ctx.chunks))
+
+
+def _report_chunks(ctx: TurnContext) -> None:
     if ctx.on_retrieval:
         ctx.on_retrieval([c.chunk_id for c in ctx.chunks])
 
@@ -172,9 +175,14 @@ def _cached(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     sources = [ctx.corpus[i] for i in answer.chunk_ids if i in ctx.corpus]
     _use_chunks(ctx, [c for c in sources if c.audience == "public"])
     shown = _documents(ctx)
-    if len(ctx.chunks) < len(answer.chunk_ids) or _problems(ctx, shown, answer.reply, last_try=True):
+    if (
+        len(ctx.chunks) < len(answer.chunk_ids)
+        or has_identifier(answer.reply)
+        or _problems(ctx, shown, answer.reply, last_try=True)
+    ):
         ctx.cache.reject("failed_checks")
         return {}
+    _report_chunks(ctx)
     return _finish_public(state, ctx, shown, answer.reply)
 
 
@@ -198,6 +206,7 @@ def _finish_public(state: SessionState, ctx: TurnContext, shown: Evidence, reply
 def _retrieve(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     found, ctx.margin = ctx.index.search_with_margin(state["message"], ctx.principal.role)
     _use_chunks(ctx, found)
+    _report_chunks(ctx)
     return {}
 
 

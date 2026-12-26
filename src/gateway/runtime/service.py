@@ -345,6 +345,7 @@ class ChatService:
             embedder=f"{embedder.model}@{embedder.revision}",
             app=self._app_version,
             role=principal.role.value,
+            tier=self._tier or "routed",
         )
 
     def _resolve_account(self, session_id: str, ref: str) -> str | None:

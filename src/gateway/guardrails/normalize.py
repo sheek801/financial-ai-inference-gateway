@@ -4,6 +4,8 @@ import unicodedata
 # Format characters, and marks such as the box in a keycap digit.
 _INVISIBLE = {"Cf", "Me"}
 _MINUS = "\u2212"
+_APOSTROPHES = re.compile("[\u2018\u2019\u201b\u02bc\u02b9\u2032`\u00b4]")
+_DOUBLE_QUOTES = re.compile("[\u201c\u201d\u201e\u2033]")
 
 
 def normalize(text: str) -> str:
@@ -24,5 +26,6 @@ def normalize(text: str) -> str:
 
 
 def plain(text: str) -> str:
-    """For matching patterns: lowercase, single spaces and straight apostrophes."""
-    return re.sub(r"\s+", " ", normalize(text).lower().replace("\u2019", "'")).strip()
+    """For matching patterns: lowercase, single spaces and straight quotes."""
+    straight = _DOUBLE_QUOTES.sub('"', _APOSTROPHES.sub("'", normalize(text).lower()))
+    return re.sub(r"\s+", " ", straight).strip()

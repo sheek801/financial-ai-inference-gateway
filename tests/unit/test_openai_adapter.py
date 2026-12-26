@@ -178,3 +178,54 @@ def test_the_openai_key_never_goes_to_another_server(monkeypatch):
 def test_bad_configs_stop_the_gateway_at_startup(fields):
     with pytest.raises(ValueError):
         factory.build(config(**fields))
+
+
+# ---- Milestone 3 security review
+
+
+def test_sr03_account_headers_never_go_to_another_server(monkeypatch):
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-secret")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-secret")
+    monkeypatch.setenv("LOCAL_MODEL_API_KEY", "")
+    monkeypatch.setenv("LOCAL_URL", "http://test/v1")
+    headers = []
+
+    def handle(request):
+        headers.append(dict(request.headers))
+        return httpx2.Response(200, json=reply({"content": "ok"}))
+
+    http = httpx2.Client(transport=httpx2.MockTransport(handle))
+    client = connect(config()).with_options(http_client=http)
+    OpenAIProvider(client, name="openai_compatible").complete(REQUEST, 3)
+    assert headers[0]["authorization"] == "Bearer none"
+    assert "secret" not in str(headers) and not [h for h in headers[0] if h.startswith("openai-")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        reply({"content": "x"}, usage={}),
+        reply({"content": "x"}, usage={"prompt_tokens": None, "completion_tokens": None}),
+        reply({"content": "x"}, usage={"prompt_tokens": 5, "completion_tokens": -1}),
+        reply({"content": 5}),
+        reply({"tool_calls": [{"id": "a", "type": "function"}]}, "tool_calls"),
+        {"choices": [{"index": 0, "finish_reason": "stop", "message": None}], "usage": USAGE},
+        {"error": "overloaded"},
+        "<html>Bad gateway</html>",
+    ],
+)
+def test_sr07_a_malformed_reply_is_a_provider_error(body):
+    with pytest.raises(ProviderError, match="provider_bad_response"):
+        provider(body, "openai_compatible")[0].complete(REQUEST, 3)
+
+
+def test_sr07_quirks_of_local_servers_are_accepted():
+    function = {"name": "x", "arguments": {"b": 2}}
+    calls = [{"function": function}, {"id": "", "function": function}, {"id": "a", "function": function}]
+    calls.append({"id": "a", "type": "function", "function": function})
+    response = provider(reply({"tool_calls": calls}, "tool_calls"), "openai_compatible")[0].complete(
+        REQUEST, 3
+    )
+    assert [b.input for b in response.content] == [{"b": 2}] * 4
+    ids = [b.id for b in response.content]
+    assert ids[2] == "a" and len(set(ids)) == 4 and all(ids)

@@ -130,7 +130,7 @@ registry/                       published versions are immutable
   models/{small,frontier}/v1.yaml
   policies/{tools,input,output,retrieval,routing,cache}/v*.yaml
   pricing/default/v1.yaml       cost only; does not affect behavior
-  releases/r00{1..4}.yaml       pins one version of everything above, with hashes; r004 is the default
+  releases/r00{1..5}.yaml       pins one version of everything above, with hashes; r005 is the default
 corpus/                         26 synthetic policy documents, Markdown with front matter
 src/gateway/
   api/            app.py  auth.py  errors.py
@@ -590,6 +590,7 @@ A deterministic heuristic defined in a versioned policy file. It adds no model c
 - Fraud, account takeover, identity theft, legal threat, regulator complaint, financial hardship, or bereavement
 - A likely state-changing request
 - A disputed amount of $500 or more (*initial*)
+- Text in a non-Latin alphabet, which the patterns above cannot read
 - An injection score in the uncertain band, or a document or memo withheld in this turn
 - A session already on frontier (see stickiness below)
 
@@ -644,7 +645,8 @@ numbers, and both tiers run with thinking off, by decision of the project owner.
 A wrong cache hit in banking is a wrong answer delivered confidently, so eligibility is narrow.
 
 **Eligible only if all are true:** first turn of a session; no PII found; injection score of zero; no risk floor; and
-nothing that suggests the question is about this customer ("my", "I paid", a date). Comparisons are left out too,
+nothing that suggests the question is about this customer ("my", "I paid", a date). The question must be plain ASCII,
+so that the signature below accounts for everything the model reads. Comparisons are left out too,
 because "is a wire faster than ACH?" and its reverse use the same words.
 
 **Written without the customer.** On a miss, the model first answers with the policy results only. It is not told who is
@@ -957,7 +959,8 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 - [x] OpenAI-compatible adapter with contract tests
 - [x] A flagged message goes to the frontier model
 - [x] Thresholds calibrated on hand-labeled dev examples
-- [ ] Adversarial code review
+- [x] Security and performance review (Gemini 4 Neon)
+- [ ] Adversarial code review (GPT-6.3 Astra)
 
 **Exit gate**
 - [x] No dev near-miss pair, including pending versus posted, returns a wrong answer (P1-01)
@@ -1112,7 +1115,31 @@ After these fixes, the answer keys of the hidden set were replayed again, lookin
 unguarded and 39 of 40 guarded. One correct answer is now probably rejected. We did not look at which one, or tune for it.
 Instead, `tests/unit/test_correct_answers_pass.py` checks everyday wording against the whole bank and corpus.
 
-### 13.4 Accepted residual risks
+### 13.4 Milestone 3 security and performance review
+
+Review by Gemini 4 Neon at commit `0c9569c`: 3 P0, 4 P1, 4 P2. We reproduced the findings on the unfixed code first.
+SR-01 and SR-04 had one cause: the model read text that the cache signature left out.
+
+| ID | Finding | Decision |
+|---|---|---|
+| SR-01 (P0) | Text in other alphabets was missing from the signature, so one customer could steer an answer served to others | Fixed: a question is cached only if the signature accounts for all of it |
+| SR-02 (P0) | C's warm pass ran right after the cold one and would have profited from the provider's prompt cache | Fixed in M4: passes wait until that cache has expired |
+| SR-03 (P0) | The OpenAI organization and project IDs were sent to local servers | Fixed. We rate this P1: they identify an account but grant no access |
+| SR-04 (P1) | Different questions shared a signature, such as a dispute's deadline and its duration | Fixed in cache policy v2, then checked with 44 new pairs: none collide |
+| SR-05 (P1) | Names that are also common words ("Will") could be stored; altered rows with identifiers were served | Fixed |
+| SR-06 (P1) | Negative, foreign and unusual amounts, and some wording, missed the risk floors | Fixed in routing policy v2 |
+| SR-07 (P1) | Malformed replies from local servers caused internal errors | Fixed |
+| SR-08 (P2) | Reading claims was quadratic: 0.3 s for 8,000 characters | Fixed: 6 ms |
+| SR-09 (P2) | Cache lookups held the database's write lock | Fixed: reads no longer take it |
+| SR-10 (P2) | The same message is embedded up to three times | **Deferred**: about 4 ms per turn |
+| SR-11 (P2) | Fixed-tier and routed services shared entries; rejected rows were reported as retrieved | Fixed |
+| SR-12 (P2) | Questions about a named merchant or person can count as general | **Accepted**: the answer still has no customer data, and it costs one extra model call |
+
+A model that misreads a cited policy can still have a wrong answer stored, such as the international wire fee for a
+domestic wire. Both amounts are in the cited text, so no check here can tell. It expires after 24 hours, and the benchmark
+measures how often it happens.
+
+### 13.5 Accepted residual risks
 
 An undetected injection can still mislead the model about the user's own data; an identifier
 split across several messages may not be detected, nor one written out in words; and a customer statement in a ticket may be false, so it is labeled.
