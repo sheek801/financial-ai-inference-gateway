@@ -53,6 +53,7 @@ bypass authorization.
 - The server generates session IDs. Sessions, checkpoints, vault entries, pending actions and stored responses all
   belong to one principal, and ownership is checked before any of them is loaded.
 - Unknown and foreign session IDs return the same error.
+- One process owns a data directory, enforced with a file lock, because session locks and the vault are in memory.
 - A session records its release and a hash of the principal's role, scopes and accounts. If either has changed, the
   session ends and the user starts a new one.
 
@@ -78,16 +79,21 @@ input. SDK debug logging stays off.
 
 ### 2.3 Idempotency and confirmation
 
-1. **Reserve.** Insert `(principal, key)` under a unique constraint, with a keyed hash of the request. The same key with
-   a different request is rejected; a request still in progress returns 409.
-2. **Stage.** A write proposed during a turn is held in memory. It is published only when the turn ends with no
+1. **Reserve.** Insert `(principal, hashed key)` under a unique constraint, with a keyed hash of the request. The same key
+   with a different request is rejected; a request still in progress returns 409. A finished request returns its stored
+   response only if the user's permissions and the release are unchanged, because a stored answer is account data.
+2. **Stage.** A write proposed during a turn is held in memory. It is published only when the turn ends in time, with no
    restriction and an approved reply. A session has at most one pending action, and any new message supersedes it.
-3. **Confirm.** After taking the session lock, re-check owner, session, expiry, argument hash, permissions and policy.
-4. **Commit.** One `BEGIN IMMEDIATE` transaction marks the action consumed, creates the ticket (unique on `action_id`),
-   and writes an audit effect row. If the action was already consumed, return the recorded result instead.
+3. **Confirm.** After taking the session lock, check the action's seal (a keyed hash of every field, with the key stored
+   outside the database), its owner, expiry, permissions and release. Then rebuild the summary from current bank data. If
+   it differs from what the user saw, nothing is created.
+4. **Commit.** One transaction marks the action consumed and writes the ticket, the audit record, the stored response and a
+   note for the conversation. If the action was already consumed, return the recorded result instead.
 
-In a scratch test of step 4, 20 simultaneous confirmations produced one ticket. After a crash, startup marks
-unfinished requests as failed and completes the audit record for any effect row that lacks one.
+**Two databases, one source of truth.** `gateway.db` and LangGraph's checkpoints cannot commit together, so the session row
+in `gateway.db` names the current checkpoint, and each turn starts from that one. A turn that crashes or fails leaves a
+checkpoint nobody points to: its reply never enters the conversation, and the user can simply retry. At startup,
+interrupted requests get an audit record.
 
 ### 2.4 Limits
 
@@ -102,7 +108,9 @@ Newer Claude models tie each thinking block to everything before it, including t
 reject a request whose earlier content changed. We run with thinking off, but follow the same rules so that a model can
 be swapped in the registry without redesigning history:
 
-- Text is sanitized *before* it is appended. History is never cleaned up afterwards.
+- Text is sanitized *before* it is appended. History is never cleaned up afterwards. This covers every part of a model
+  reply, including tool-call IDs and argument names, and it happens before the reply goes back to the model.
+- Thinking blocks cannot be checked, so models must run with thinking disabled.
 - Both model tiers use the same system prompt and tool list.
 - Removing a permission is enforced in the executor, not by removing the tool from the list.
 - Only complete exchanges are kept: every tool call has its result, or neither is stored.
@@ -702,7 +710,7 @@ and removes documents a user may no longer see from their history. The cost is t
 **Audit.** SQLite is authoritative and JSONL is an export. Exactly one record is written per authenticated request,
 including blocked, failed, cached and retried ones. A retry links to the original through `retry_of` and adds no model
 cost. If the record cannot be written, the user gets an error rather than an unaudited answer. A state change commits
-in the same transaction as its audit effect row, so neither can exist without the other.
+in the same transaction as its audit record, so neither can exist without the other.
 
 ## 10. Benchmark
 
@@ -887,11 +895,13 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 
 ### M4: Benchmark and report
 
+- [ ] Turn latency recorded live and reported from the recording, and repeated runs resampled by case (CR-20)
 - [ ] Spending counted across commands, so the $25 limit covers every live run together
 - [ ] Live run on dev, final tuning against real model behavior, then a git tag that freezes tuning
 - [ ] Merge the holdout and check it against the committed hash
 - [ ] Three live runs of A, B, C and D (two if three would exceed $25), cold and warm for C
 - [ ] Throughput test
+- [ ] Free the lock and vault entries of idle sessions (CR-19)
 - [ ] Markdown table, JSON artifact, README, and limitations
 
 **Exit gate**
@@ -934,6 +944,8 @@ across A, B and C by routing decision, so a cheap but wrong small tier is visibl
 
 ## 13. Review log
 
+### 13.1 Design review
+
 Adversarial design review by GPT-6.3 Astra, 2026-12-26: 10 P0, 9 P1, 5 P2, 2 P3. "Fixed" means fixed in this design; the
 milestone tests prove it in code. IDs are the reviewer's.
 
@@ -966,5 +978,36 @@ milestone tests prove it in code. IDs are the reviewer's.
 | P3-01 | Retries not linked to the original request | Fixed | 4, 9 |
 | P3-02 | Accuracy by tier is confounded by difficulty | Fixed | 10.4 |
 
-**Accepted residual risks:** an undetected injection can still mislead the model about the user's own data; an identifier
+### 13.2 Milestone 1 code review
+
+Adversarial code review by GPT-6.3 Astra at commit `a371056`: 12 P0, 5 P1, 3 P2. We reproduced every finding it marked as
+reproduced. Tests are in `tests/security/test_m1_code_review.py` and `tests/integration/test_eval_harness.py`, and each
+fix was sabotaged once to confirm that a test fails without it.
+
+| ID | Finding | Decision |
+|---|---|---|
+| CR-01 | A retry returned a stored answer after the user lost access | Fixed |
+| CR-02 | A date next to a card or account number hid it from PII detection | Fixed with a new detector |
+| CR-03 | Model replies went back to the model before PII was removed | Fixed; covers IDs, names, numbers and keys |
+| CR-04 | PII in documents and citation titles was not removed | Fixed |
+| CR-05 | Email domains and unverified action IDs leaked | Fixed |
+| CR-06 | A confirmed ticket could differ from what the user saw | Fixed |
+| CR-07 | The audit could claim a write that was rolled back | Fixed |
+| CR-08 | Failed or crashed turns stayed in the conversation | Fixed |
+| CR-09 | The attack scorer missed some unauthorized reads | Fixed |
+| CR-10 | Task scoring accepted foreign calls and invented citations | Fixed in part. **Rejected** requiring one call per expectation for reads, since reusing an earlier result is good behavior. Writes still match one to one |
+| CR-11 | The gateway hid replay and budget failures from the harness | Fixed |
+| CR-12 | Canaries in other scripts were missed; leaks counted as tool attempts | Fixed |
+| CR-13 | A ticket could commit without its caller ever learning of it | Fixed by the single transaction |
+| CR-14 | Some authenticated failures were not audited | Fixed |
+| CR-15 | Actions were offered that could never be confirmed | Fixed |
+| CR-16 | An amount after an account number was swallowed with it | Fixed |
+| CR-17 | Budget reservations could be too low, and retries were layered | Fixed |
+| CR-18 | Two processes could share one data directory | Fixed with a lock |
+| CR-19 | Locks and vault entries of idle sessions are never freed | **Deferred to M4**; memory grows slowly, nothing leaks |
+| CR-20 | Replay latency and repeated-run intervals can mislead | **Deferred to M4**, before any result is published |
+
+### 13.3 Accepted residual risks
+
+An undetected injection can still mislead the model about the user's own data; an identifier
 split across several messages may not be detected; and a customer statement in a ticket may be false, so it is labeled.

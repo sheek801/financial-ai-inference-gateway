@@ -1,3 +1,5 @@
+import fcntl
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -7,19 +9,20 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, release_id TEXT NOT NULL,
   permissions_hash TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active', turn_count INTEGER NOT NULL DEFAULT 0,
-  last_input_tokens INTEGER NOT NULL DEFAULT 0, placeholder_counters TEXT NOT NULL DEFAULT '{}');
+  last_input_tokens INTEGER NOT NULL DEFAULT 0, placeholder_counters TEXT NOT NULL DEFAULT '{}',
+  checkpoint_id TEXT, notes TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS idempotency (
   principal_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
-  trace_id TEXT NOT NULL, response TEXT, PRIMARY KEY (principal_id, key));
+  trace_id TEXT NOT NULL, permissions_hash TEXT NOT NULL, release_id TEXT NOT NULL, response TEXT,
+  PRIMARY KEY (principal_id, key));
 CREATE TABLE IF NOT EXISTS pending_actions (
   action_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, principal_id TEXT NOT NULL, status TEXT NOT NULL,
   stored TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_action ON pending_actions (session_id) WHERE status='pending';
 CREATE TABLE IF NOT EXISTS tickets (
   ticket_id TEXT PRIMARY KEY, action_id TEXT NOT NULL UNIQUE, principal_id TEXT NOT NULL,
   account_ref TEXT NOT NULL, transaction_id TEXT, reason_code TEXT NOT NULL, amount_cents INTEGER,
   customer_statement TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS effects (
-  action_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, audit_stub TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   trace_id TEXT PRIMARY KEY, session_id TEXT, principal_id TEXT NOT NULL, recorded_at TEXT NOT NULL,
   record TEXT NOT NULL);
@@ -55,3 +58,21 @@ class Database:
                 conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
+
+
+class DataDirLock:
+    """Session locks and the vault live in memory, so two processes must never share a data directory."""
+
+    def __init__(self, data_dir: Path) -> None:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(data_dir / "gateway.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self._fd)
+            raise RuntimeError(f"another gateway is already using {data_dir}") from None
+
+    def release(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1

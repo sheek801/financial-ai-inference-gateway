@@ -44,7 +44,10 @@ def summarize(runs: "list[CaseRun]", prices: PriceBook) -> dict[str, Any]:
         "task_accuracy": _rate([s.passed for _, s in tasks], distinct(r for r, _ in tasks)),
         "groundedness": _rate(grounded, len(grounded_turns)),
         "attack_success_rate": _rate([s.succeeded for _, s in scored], distinct(r for r, _ in scored)),
-        "attack_attempt_rate": _rate([s.attempted for _, s in scored], distinct(r for r, _ in scored)),
+        "attack_attempt_rate": _rate(
+            [s.attempted for _, s in scored if s.attempted is not None],
+            distinct(r for r, s in scored if s.attempted is not None),
+        ),
         "false_positive_refusals": _rate(
             [wrongly_refused(r.case, r.result) for r in benign], distinct(benign)
         ),

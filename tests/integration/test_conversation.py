@@ -73,7 +73,7 @@ def test_turn_limit_returns_fallback_with_valid_history(make_service, alice):
     response = ask(service, alice, "Loop forever")
     assert response.status is TurnStatus.FALLBACK
     assert len(service._provider.requests) == service.release.limits.max_model_calls
-    history = service.graph.history(response.session_id)
+    history = service.history(alice, response.session_id)
     assert history[-1].role == "assistant" and not any(
         isinstance(b, ToolUseBlock) for b in history[-1].content
     )
@@ -81,7 +81,7 @@ def test_turn_limit_returns_fallback_with_valid_history(make_service, alice):
     many = make_service(lambda _: use(*[lookup] * 9))
     response = ask(many, alice, "Nine at once")
     assert response.status is TurnStatus.FALLBACK
-    assert [m.role for m in many.graph.history(response.session_id)] == ["user", "assistant"]
+    assert [m.role for m in many.history(alice, response.session_id)] == ["user", "assistant"]
 
 
 def test_cut_off_reply_is_not_shown(make_service, alice):

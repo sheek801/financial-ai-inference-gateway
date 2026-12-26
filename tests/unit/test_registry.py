@@ -90,3 +90,5 @@ def test_models_that_cannot_turn_thinking_off_are_rejected_at_startup(registry):
         check_config(config.model_copy(update={"model": "claude-sonnet-5-6"}))
     with pytest.raises(ValueError, match="temperature"):
         check_config(config.model_copy(update={"params": {"temperature": 0}}))
+    with pytest.raises(ValueError, match="thinking disabled"):
+        check_config(config.model_copy(update={"params": {}}))

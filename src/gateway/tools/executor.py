@@ -9,7 +9,6 @@ from gateway.contracts.http import Principal
 from gateway.contracts.llm import ToolResultBlock, ToolUseBlock
 from gateway.contracts.tools import StoredAction, ToolCallRecord
 from gateway.governance.hashing import canonical_json, keyed_hash
-from gateway.guardrails.normalize import normalize
 from gateway.guardrails.pii import redact
 from gateway.tools.authorization import AuthorizedCall, Authorizer, ToolDenied
 from gateway.tools.fixtures import Bank
@@ -37,7 +36,7 @@ def redact_strings(value: Any) -> Any:
         return {k: redact_strings(v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact_strings(v) for v in value]
-    return redact(normalize(value))[0] if isinstance(value, str) else value
+    return redact(value)[0] if isinstance(value, str) else value
 
 
 class TurnTools:

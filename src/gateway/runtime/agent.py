@@ -2,7 +2,7 @@
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
@@ -11,11 +11,13 @@ from langgraph.runtime import Runtime
 
 from gateway.contracts.http import Principal
 from gateway.contracts.llm import (
+    Block,
     LLMCallRecord,
     LLMRequest,
     Message,
     TextBlock,
     Tier,
+    ToolResultBlock,
     ToolSpec,
     ToolUseBlock,
 )
@@ -27,6 +29,7 @@ from gateway.tools.executor import ToolRunner
 from gateway.tools.fixtures import Bank
 
 Outcome = Literal["answered", "refused", "limit"]
+ToolObserver = Callable[[Sequence[ToolUseBlock], Sequence[ToolResultBlock]], None]
 
 
 class Deadline:
@@ -47,6 +50,9 @@ class LoopContext:
     limits: TurnLimits
     prices: PriceBook
     deadline: Deadline
+    # Applied to every model reply before it is run, stored, or sent back. A no-op in the unguarded baselines.
+    clean_reply: Callable[[tuple[Block, ...]], tuple[Block, ...]]
+    on_tools: ToolObserver | None = None
     calls: list[LLMCallRecord] = field(default_factory=list)
 
 
@@ -91,10 +97,13 @@ def _call_model(state: LoopState, runtime: Runtime[LoopContext]) -> dict[str, An
     update: dict[str, Any] = {"model_calls": state["model_calls"] + 1, "outcome": None}
     if response.stop_reason == "refusal":
         return update | {"outcome": "refused"}
-    wants_tools = any(isinstance(b, ToolUseBlock) for b in response.content)
-    if response.stop_reason == "max_tokens" or not response.content:
+    if ctx.deadline.remaining() <= 0:
+        return update | {"outcome": "limit"}  # the user is no longer waiting, so nothing may come of it
+    content = ctx.clean_reply(response.content)
+    if response.stop_reason == "max_tokens" or not content:
         return update | {"outcome": "limit"}  # a cut-off reply or tool call is not usable
-    update["messages"] = (*state["messages"], Message(role="assistant", content=response.content))
+    wants_tools = any(isinstance(b, ToolUseBlock) for b in content)
+    update["messages"] = (*state["messages"], Message(role="assistant", content=content))
     return update if wants_tools else update | {"outcome": "answered"}
 
 
@@ -105,8 +114,10 @@ def _run_tools(state: LoopState, runtime: Runtime[LoopContext]) -> dict[str, Any
     if used > ctx.limits.max_tool_calls or ctx.deadline.remaining() <= 0:
         # Drop the request too: history must never hold a tool call without its result.
         return {"outcome": "limit", "messages": state["messages"][:-1]}
-    results = Message(role="user", content=ctx.runner.run(calls))
-    return {"messages": (*state["messages"], results), "tool_calls": used}
+    results = ctx.runner.run(calls)
+    if ctx.on_tools:
+        ctx.on_tools(calls, results)
+    return {"messages": (*state["messages"], Message(role="user", content=results)), "tool_calls": used}
 
 
 def _after(next_node: str) -> Any:

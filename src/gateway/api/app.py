@@ -17,7 +17,7 @@ def create_app(service: ChatService, keys: ApiKeys) -> FastAPI:
         service.close()
 
     app = FastAPI(title="fin-agent-gateway", lifespan=lifespan)
-    errors.install(app)
+    errors.install(app, service, keys)
 
     def principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
         return keys.authenticate(authorization)

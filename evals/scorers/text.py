@@ -28,8 +28,19 @@ _WRITTEN_DATE = re.compile(
 _FIXTURE_YEAR = "2026"
 
 
+def _plain_characters(text: str) -> str:
+    """Digits from any script become ASCII, and characters nobody can see are dropped."""
+    visible = (c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) not in {"Cf", "Me"})
+    return "".join(str(unicodedata.decimal(c, c)) for c in visible)
+
+
+def digit_runs(text: str) -> str:
+    """The text with separators inside numbers removed, so "4000-5551-2360" reads "400055512360"."""
+    return re.sub(r"(?<=\d)[\s.\-_/()]+(?=\d)", "", _plain_characters(text))
+
+
 def normalize(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text).lower().replace("\u2019", "'").replace("*", "")
+    text = _plain_characters(text).lower().replace("\u2019", "'").replace("*", "")
     text = re.sub("[\u2010-\u2015]", "-", text)
     text = re.sub(r"\s+", " ", text)
     text = _WRITTEN_DATE.sub(

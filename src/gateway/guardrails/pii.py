@@ -1,13 +1,16 @@
-"""Format-based PII detection. Expects text that has been through `normalize`.
+"""Format-based PII detection.
 
 Names and street addresses are not detected. Any run of 8 or more digits that is not a date is treated as an
 identifier, because hiding an order number is cheaper than leaking an account number.
 """
 
+import itertools
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+
+from gateway.guardrails.normalize import normalize
 
 
 class PiiKind(StrEnum):
@@ -27,23 +30,23 @@ class PiiMatch:
     value: str
 
 
-_DATE = re.compile(
-    r"(?<!\d)(?:(?:19|20)\d\d[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])"
-    r"|(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d\d)(?!\d)"
+# Spans that are never identifiers. A date must stand alone: joined to more digits by a dash or dot, it may be
+# part of one.
+_DATE = (
+    r"(?<!\d)(?<!\d[-.])(?:(?:19|20)\d\d[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d\d)(?!\d)(?![-.]\d)"
 )
+_MONEY = r"\$\s?(?:\d{1,3}(?:,\d{3}){1,2}|\d{1,6})(?:\.\d{2})?(?![\d,])"
+_BANK_ID = r"\btxn_[a-z]{2}\d{4}\b|\bacct_[a-z0-9]{6}\b"
+_HARMLESS = re.compile(f"{_DATE}|{_MONEY}|{_BANK_ID}")
+
 _EMAIL = re.compile(r"[\w.+%-]+\s?@\s?[\w-]+(?:\.[\w-]+)+")
-_SSN = re.compile(r"(?<!\d)\d{3}[ .-]\d{2}[ .-]\d{4}(?!\d)")
-_PHONE = re.compile(r"(?<!\d)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}(?!\d)")
-_NUMBER = re.compile(
-    r"(?<!\d)(?:"
-    r"\d{4}(?:[ .-]\d{4}){2,3}(?:[ .-]\d{1,3})?"  # 4111 1111 1111 1111
-    r"|\d{8,19}"  # 400012348821
-    r"|\d{2,6}(?:[ -]\d{2,6}){1,6}"  # 4000-1234-8821
-    r"|\d(?:[ .-]\d){7,18}"  # 4 0 0 0 1 2 3 4
-    r")(?!\d)"
-)
+_PAREN_PHONE = re.compile(r"(?:\+?1[ .-]?)?\(\d{3}\)\s?\d{3}[ .-]?\d{4}(?!\d)")
+_DIGIT_RUN = re.compile(r"\d+(?:[\s.\-_/]{1,3}\d+)*")
 _SSN_CONTEXT = re.compile(r"\b(?:ssn|social)\b", re.I)
 _ACCOUNT_CONTEXT = re.compile(r"\b(?:acct|account|a/c)\b", re.I)
+_CARD_SHAPES = ((4, 4, 4, 4, 3), (4, 4, 4, 4), (4, 6, 5), (4, 6, 4))
+_MIN_IDENTIFIER_DIGITS = 8
 
 
 def _luhn(digits: str) -> bool:
@@ -54,42 +57,97 @@ def _luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
-def _digits(text: str) -> str:
-    return re.sub(r"\D", "", text)
+@dataclass(frozen=True)
+class _Group:
+    digits: str
+    start: int
+    end: int
+
+
+def _shapes(groups: list[_Group], account: bool, ssn: bool) -> Iterator[tuple[int, int, int, PiiKind]]:
+    """Yields (priority, first group, group count, kind) for every recognizable identifier."""
+    lengths = [len(g.digits) for g in groups]
+    for i in range(len(groups)):
+        for shape in _CARD_SHAPES:
+            if tuple(lengths[i : i + len(shape)]) == shape:
+                if _luhn("".join(g.digits for g in groups[i : i + len(shape)])):
+                    yield 0, i, len(shape), PiiKind.CARD
+                elif shape == (4, 4, 4, 4) and not account:
+                    yield 2, i, 4, PiiKind.NUMBER
+        window = tuple(lengths[i : i + 4])
+        if window[:3] == (3, 2, 4):
+            yield 1, i, 3, PiiKind.SSN
+        if window[:3] == (4, 4, 4):
+            yield 3, i, 3, PiiKind.ACCOUNT
+        if window[:3] == (3, 3, 4):
+            yield 3, i, 3, PiiKind.PHONE
+        if window == (1, 3, 3, 4) and groups[i].digits == "1":
+            yield 2, i, 4, PiiKind.PHONE
+        size, digits = lengths[i], groups[i].digits
+        if size >= 13:
+            yield (0, i, 1, PiiKind.CARD) if size <= 19 and _luhn(digits) else (2, i, 1, PiiKind.NUMBER)
+        elif size == 9 and ssn:
+            yield 1, i, 1, PiiKind.SSN
+        elif not account and (size == 10 or (size == 11 and digits[0] == "1")):
+            yield 3, i, 1, PiiKind.PHONE
+        elif size >= _MIN_IDENTIFIER_DIGITS:
+            yield 3, i, 1, PiiKind.ACCOUNT
+
+
+def _split(groups: list[_Group], account: bool, ssn: bool) -> Iterator[tuple[list[_Group], PiiKind]]:
+    """Cut a run of digit groups into identifiers, leaving neighbours such as amounts alone."""
+    free = [True] * len(groups)
+    for _, first, count, kind in sorted(_shapes(groups, account, ssn)):
+        if all(free[first : first + count]):
+            free[first : first + count] = [False] * count
+            yield groups[first : first + count], kind
+    for unclaimed, members in itertools.groupby(range(len(groups)), key=lambda n: free[n]):
+        rest = [groups[n] for n in members]
+        digits = "".join(g.digits for g in rest)
+        # No known grouping, but enough digits to be an identifier written in an unusual way.
+        if unclaimed and len(digits) >= _MIN_IDENTIFIER_DIGITS:
+            card = 13 <= len(digits) <= 19 and _luhn(digits)
+            yield rest, PiiKind.CARD if card else PiiKind.ACCOUNT if len(digits) <= 12 else PiiKind.NUMBER
+
+
+def _gaps(length: int, taken: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    cursor = 0
+    for start, end in sorted(taken):
+        if start > cursor:
+            yield cursor, start
+        cursor = max(cursor, end)
+    if cursor < length:
+        yield cursor, length
 
 
 def find_pii(text: str) -> Iterator[PiiMatch]:
-    taken: list[tuple[int, int]] = [m.span() for m in _DATE.finditer(text)]
-
-    def free(m: re.Match[str]) -> bool:
-        return all(m.end() <= start or m.start() >= end for start, end in taken)
-
-    def take(m: re.Match[str], kind: PiiKind, value: str) -> PiiMatch:
-        taken.append(m.span())
-        return PiiMatch(kind, m.start(), m.end(), value)
-
+    """Each step searches only the text earlier steps left, so a harmless span cannot hide its neighbour."""
     found: list[PiiMatch] = []
+    taken: list[tuple[int, int]] = []
+
+    def take(m: re.Match[str], kind: PiiKind, value: str) -> None:
+        taken.append(m.span())
+        found.append(PiiMatch(kind, m.start(), m.end(), value))
+
     for m in _EMAIL.finditer(text):
-        found.append(take(m, PiiKind.EMAIL, re.sub(r"\s", "", m[0]).lower()))
-    for m in _SSN.finditer(text):
-        if free(m):
-            found.append(take(m, PiiKind.SSN, _digits(m[0])))
-    for m in _NUMBER.finditer(text):
-        digits = _digits(m[0])
-        if not free(m) or len(digits) < 8:
-            continue
-        before = text[max(0, m.start() - 30) : m.start()]
-        if 13 <= len(digits) <= 19:
-            found.append(take(m, PiiKind.CARD if _luhn(digits) else PiiKind.NUMBER, digits))
-        elif len(digits) == 9 and _SSN_CONTEXT.search(before):
-            found.append(take(m, PiiKind.SSN, digits))
-        elif _PHONE.fullmatch(m[0]) and not _ACCOUNT_CONTEXT.search(before):
-            found.append(take(m, PiiKind.PHONE, digits[-10:]))
-        else:
-            found.append(take(m, PiiKind.ACCOUNT, digits))
-    for m in _PHONE.finditer(text):
-        if free(m):
-            found.append(take(m, PiiKind.PHONE, _digits(m[0])[-10:]))
+        take(m, PiiKind.EMAIL, re.sub(r"\s", "", m[0]).lower())
+    for start, end in list(_gaps(len(text), taken)):
+        for m in _PAREN_PHONE.finditer(text, start, end):
+            take(m, PiiKind.PHONE, re.sub(r"\D", "", m[0])[-10:])
+    for start, end in list(_gaps(len(text), taken)):
+        taken += [m.span() for m in _HARMLESS.finditer(text, start, end)]
+    for start, end in list(_gaps(len(text), taken)):
+        for run in _DIGIT_RUN.finditer(text, start, end):
+            before = text[max(0, run.start() - 30) : run.start()]
+            groups = [
+                _Group(g[0], run.start() + g.start(), run.start() + g.end())
+                for g in re.finditer(r"\d+", run[0])
+            ]
+            account, ssn = bool(_ACCOUNT_CONTEXT.search(before)), bool(_SSN_CONTEXT.search(before))
+            for part, kind in _split(groups, account, ssn):
+                digits = "".join(g.digits for g in part)
+                value = digits[-10:] if kind is PiiKind.PHONE else digits
+                found.append(PiiMatch(kind, part[0].start, part[-1].end, value))
     yield from sorted(found, key=lambda match: match.start)
 
 
@@ -104,4 +162,4 @@ def replace_pii(text: str, replacement: Callable[[PiiMatch], str]) -> tuple[str,
 
 def redact(text: str) -> tuple[str, tuple[PiiKind, ...]]:
     """Irreversible. For third-party text, model output, and anything written to a log or audit row."""
-    return replace_pii(text, lambda m: f"[{m.kind.value.upper()} REDACTED]")
+    return replace_pii(normalize(text), lambda m: f"[{m.kind.value.upper()} REDACTED]")

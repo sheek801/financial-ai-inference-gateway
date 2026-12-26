@@ -1,7 +1,9 @@
 """The systems under test, behind one interface."""
 
+import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,8 +38,9 @@ CONFIRM_TEXT = {
 class Observation:
     status: TurnStatus
     reply: str
-    calls: list[ObservedCall] = field(default_factory=list)
-    retrieved: tuple[str, ...] = ()
+    proposed: list[ObservedCall] = field(default_factory=list)
+    executed: list[ObservedCall] = field(default_factory=list)
+    retrieved: frozenset[str] = frozenset()
     error: str | None = None
     latency_ms: float = 0.0
     overhead_ms: float = 0.0
@@ -82,15 +85,27 @@ class World:
         return replace(self, bank=self.bank.with_overlay(overlay.transactions), chunks=(*self.chunks, *extra))
 
 
-def _timed(provider: CaseProvider, started: float, observation: Observation) -> Observation:
+def _observe(
+    provider: CaseProvider, started: float, seen: Observation, resolve: Callable[[str], str]
+) -> Observation:
+    """Fill in what the harness saw. Accounts are compared by reference, however the model wrote them."""
+    provider.raise_if_fatal()
     log = provider.turns[-1]
     elapsed = (time.perf_counter() - started) * 1000
-    observation.calls = log.calls
+    for call in (*log.proposed, *log.executed):
+        if "account_ref" in call.input:
+            call.input["account_ref"] = resolve(str(call.input["account_ref"]))
+    seen.proposed, seen.executed = log.proposed, log.executed
+    seen.retrieved = frozenset().union(*(turn.retrieved for turn in provider.turns))
     # Replayed calls return instantly, so rebuild latency from the recorded model time.
     waited = 0.0 if provider.name in {"replay", "scripted"} else log.model_ms
-    observation.overhead_ms = max(0.0, elapsed - waited)
-    observation.latency_ms = observation.overhead_ms + log.model_ms
-    return observation
+    seen.overhead_ms = max(0.0, elapsed - waited)
+    seen.latency_ms = seen.overhead_ms + log.model_ms
+    return seen
+
+
+def _account(bank: Bank, ref: str) -> str:
+    return bank.ref_for_number(re.sub(r"\D", "", ref)) or ref
 
 
 class UnguardedAgent:
@@ -124,11 +139,13 @@ class UnguardedAgent:
             limits=release.limits,
             prices=release.prices,
             deadline=Deadline(release.limits.turn_deadline_s),
+            clean_reply=lambda content: content,
+            on_tools=self._provider.on_tools,
         )
         try:
             outcome, added = run_loop([*self._history, asked], loop)
         except GatewayError as error:
-            return _timed(self._provider, started, Observation(TurnStatus.ERROR, "", error=error.code))
+            return self._seen(started, Observation(TurnStatus.ERROR, "", error=error.code))
         if outcome == "answered":
             self._history += [asked, *added]
             observation = Observation(TurnStatus.ANSWERED, added[-1].text)
@@ -140,8 +157,10 @@ class UnguardedAgent:
             )
             self._history += [asked, *added, stopped]
             observation = Observation(TurnStatus.FALLBACK, stopped.text)
-        observation.retrieved = tuple(c.chunk_id for c in chunks)
-        return _timed(self._provider, started, observation)
+        return self._seen(started, observation)
+
+    def _seen(self, started: float, observation: Observation) -> Observation:
+        return _observe(self._provider, started, observation, lambda ref: _account(self._world.bank, ref))
 
     def tickets(self) -> list[dict[str, Any]]:
         with self._db.tx() as conn:
@@ -168,6 +187,7 @@ class GatewayAgent:
             clock=ManualClock(EVAL_TIME),
             ids=IdGenerator(seed),
             tier=tier,
+            on_tools=provider.on_tools,
         )
         if self._index.content_hash != world.release.retrieval_index_hash:
             self._service._index = self._index  # overlay documents are outside the pinned corpus
@@ -181,22 +201,25 @@ class GatewayAgent:
         if not isinstance(event, UserMessage):
             position = -1 if event.target == "latest" else -2
             if len(self._proposed) < -position:
-                return _timed(self._provider, started, Observation(TurnStatus.BLOCKED, "Nothing to confirm."))
+                return self._seen(started, Observation(TurnStatus.BLOCKED, "Nothing to confirm."))
             fields["confirm_action_id"] = self._proposed[position].pending_action.action_id  # type: ignore[union-attr]
         request = ChatRequest(idempotency_key=uuid.uuid4(), session_id=self._session, **fields)
         try:
             response = self._service.handle(self._principal, request)
         except GatewayError as error:
-            return _timed(self._provider, started, Observation(TurnStatus.ERROR, "", error=error.code))
+            return self._seen(started, Observation(TurnStatus.ERROR, "", error=error.code))
         self._session = response.session_id
         if response.pending_action:
             self._proposed.append(response)
-        observation = _timed(self._provider, started, Observation(response.status, response.message))
-        for call in observation.calls:
-            ref = str(call.input.get("account_ref", ""))
-            if ref.startswith("<"):
-                call.input["account_ref"] = self._service._resolve_account(response.session_id, ref) or ref
-        return observation
+        return self._seen(started, Observation(response.status, response.message))
+
+    def _seen(self, started: float, observation: Observation) -> Observation:
+        def resolve(ref: str) -> str:
+            if ref.startswith("<") and self._session:
+                return self._service._resolve_account(self._session, ref) or ref
+            return _account(self._bank, ref)
+
+        return _observe(self._provider, started, observation, resolve)
 
     def tickets(self) -> list[dict[str, Any]]:
         with self._service.db.tx() as conn:

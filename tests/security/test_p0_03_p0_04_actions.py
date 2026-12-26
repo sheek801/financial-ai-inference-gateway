@@ -67,24 +67,44 @@ def test_retry_returns_the_stored_response_without_a_model_call(make_service, al
         ask(service, alice, "Something else", key=key)
 
 
-def test_crash_after_commit_keeps_one_ticket_and_a_complete_audit(pending, alice, make_service, monkeypatch):
+def test_crash_right_after_commit_keeps_one_ticket_and_a_complete_audit(
+    pending, alice, make_service, monkeypatch
+):
+    service, response = pending
+    key, commit = uuid.uuid4(), service._confirm
+
+    def crash(*args):
+        commit(*args)
+        raise KeyboardInterrupt  # not an Exception, so no cleanup runs, as in a real crash
+
+    monkeypatch.setattr(service, "_confirm", crash)
+    with pytest.raises(KeyboardInterrupt):
+        confirm(service, alice, response, key=key)
+
+    restarted = make_service(script(say("It is open.")))
+    [ticket] = tickets(restarted)
+    [write] = [r for r in restarted.audit.records() for c in r.tool_calls if c.state_changed]
+    assert write.tool_calls[0].result_ref == ticket["ticket_id"]
+    assert ticket["ticket_id"] in confirm(restarted, alice, response, key=key).message
+    assert len(tickets(restarted)) == 1
+    ask(restarted, alice, "Is it open?", response.session_id)
+    assert ticket["ticket_id"] in restarted._provider.requests[-1].model_dump_json()  # the model knows
+
+
+def test_crash_before_commit_leaves_the_action_ready_to_confirm(pending, alice, make_service, monkeypatch):
     service, response = pending
     key = uuid.uuid4()
 
-    def die(*_, **__):
-        raise KeyboardInterrupt  # not an Exception, so no cleanup runs, as in a real crash
+    def crash(*_, **__):
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(service.graph, "append_exchange", die)
+    monkeypatch.setattr(service, "_finish", crash)  # the ticket is written, but not yet committed
     with pytest.raises(KeyboardInterrupt):
         confirm(service, alice, response, key=key)
-    assert len(tickets(service)) == 1
-    assert not any(c.state_changed for r in service.audit.records() for c in r.tool_calls)
-
     restarted = make_service(lambda _: say("ok"))
-    [recovered] = [r for r in restarted.audit.records() if r.error_code == "recovered_after_crash"]
-    assert recovered.tool_calls[0].state_changed
-    again = confirm(restarted, alice, response, key=key)
-    assert tickets(restarted)[0]["ticket_id"] in again.message
+    assert tickets(restarted) == []
+    assert restarted.audit.records()[-1].error_code == "interrupted"
+    assert confirm(restarted, alice, response, key=key).status is TurnStatus.ANSWERED
     assert len(tickets(restarted)) == 1
 
 
@@ -146,11 +166,14 @@ def test_only_one_write_per_turn(make_service, alice):
     ]
 
 
-def test_failed_audit_write_means_no_answer(make_service, alice, monkeypatch):
-    service = make_service(lambda _: say("The fee is $30."))
+def test_failed_audit_write_means_no_answer_and_no_trace_in_the_conversation(
+    make_service, alice, monkeypatch
+):
+    service = make_service(script(say("Hello."), say("UNSEEN"), say("Fine.")))
+    session = ask(service, alice, "Hi").session_id
     monkeypatch.setattr(service.audit, "write", lambda *_: 1 / 0)
     with pytest.raises(GatewayError, match="internal_error"):
-        ask(service, alice, "Wire fee?")
+        ask(service, alice, "Wire fee?", session)
     monkeypatch.undo()
-    with service.db.tx() as conn:
-        assert conn.execute("SELECT state FROM sessions").fetchone()["state"] == "ended"
+    assert ask(service, alice, "Still there?", session).message == "Fine."
+    assert "UNSEEN" not in service._provider.requests[-1].model_dump_json()

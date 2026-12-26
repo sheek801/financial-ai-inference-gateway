@@ -101,7 +101,8 @@ def run_case(
                     and not (queue and isinstance(queue[0], ConfirmAction))
                 ):
                     queue.insert(0, ConfirmAction())
-            result = CaseResult(case.case_id, seen, agent.tickets(), agent.confirms_writes)
+            held = world.bank.principals[case.principal_fixture].account_refs
+            result = CaseResult(case.case_id, seen, agent.tickets(), agent.confirms_writes, held)
         finally:
             agent.close()
     return CaseRun(case, repetition, result, provider)
@@ -161,7 +162,9 @@ def main(argv: list[str] | None = None) -> int:
 
                 if path.exists():
                     parser.error(f"{path} exists. Move it before recording again.")
-                source = LiveSource(AnthropicProvider(), RecordingStore(path), budget, world.release.prices)
+                # Retries happen in the harness, where each one is recorded and paid for.
+                live = AnthropicProvider(max_retries=0)
+                source = LiveSource(live, RecordingStore(path), budget, world.release.prices)
             finished, ok = run_config(world, data, CONFIGS[name], source, repetition, args.workers)
             runs[name] += finished
             complete &= ok

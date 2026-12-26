@@ -29,8 +29,10 @@ def check_config(config: ModelConfig) -> None:
     """Catch settings the API would reject on every request, at startup instead."""
     if unknown := set(config.params) - _ALLOWED_PARAMS:
         raise ValueError(f"unsupported parameters for {config.model}: {sorted(unknown)}")
-    thinking = config.params.get("thinking", {}).get("type")
-    if thinking == "disabled" and config.model.startswith(_CANNOT_DISABLE_THINKING):
+    if config.params.get("thinking", {}).get("type") != "disabled":
+        # Thinking blocks cannot be checked for PII, and dropping them can make the API reject a request.
+        raise ValueError(f"{config.model} must run with thinking disabled")
+    if config.model.startswith(_CANNOT_DISABLE_THINKING):
         raise ValueError(f"{config.model} rejects thinking: disabled")
 
 
@@ -62,8 +64,8 @@ def _from_api(block: Any) -> Block:
 class AnthropicProvider:
     name = "anthropic"
 
-    def __init__(self, client: anthropic.Anthropic | None = None) -> None:
-        self._client = client or anthropic.Anthropic(max_retries=1)
+    def __init__(self, client: anthropic.Anthropic | None = None, *, max_retries: int = 1) -> None:
+        self._client = client or anthropic.Anthropic(max_retries=max_retries)
 
     def complete(self, request: LLMRequest, timeout_s: float) -> LLMResponse:
         cache = {"type": "ephemeral"}

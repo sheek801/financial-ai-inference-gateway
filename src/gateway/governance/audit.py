@@ -55,17 +55,6 @@ class AuditLog:
             ),
         )
 
-    def recover(self) -> int:
-        """Complete the audit trail for writes that committed just before a crash."""
-        with self._db.tx() as conn:
-            rows = conn.execute(
-                "SELECT audit_stub FROM effects WHERE trace_id NOT IN (SELECT trace_id FROM audit)"
-            ).fetchall()
-            for row in rows:
-                stub = AuditRecord.model_validate_json(row["audit_stub"])
-                self.write(conn, stub.model_copy(update={"error_code": "recovered_after_crash"}))
-        return len(rows)
-
     def records(self) -> list[AuditRecord]:
         with self._db.tx() as conn:
             rows = conn.execute("SELECT record FROM audit ORDER BY rowid").fetchall()

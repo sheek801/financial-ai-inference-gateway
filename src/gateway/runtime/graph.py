@@ -4,7 +4,7 @@ import operator
 import re
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -14,14 +14,16 @@ from langgraph.types import RunnableConfig
 
 from gateway.contracts.audit import Action, GuardrailStage, GuardrailVerdict
 from gateway.contracts.http import Citation, Principal, TurnStatus
-from gateway.contracts.llm import Block, Message, TextBlock, ToolUseBlock
+from gateway.contracts.llm import Message, TextBlock
 from gateway.errors import GatewayError
 from gateway.governance.audit import TurnTrace
 from gateway.guardrails.pii import redact
 from gateway.retrieval.bm25 import Bm25Index
 from gateway.retrieval.corpus import Chunk
 from gateway.runtime.agent import LoopContext, Outcome, run_loop, user_message
-from gateway.tools.executor import TurnTools, redact_strings
+from gateway.runtime.sanitize import ReplySanitizer
+from gateway.runtime.sessions import Session
+from gateway.tools.executor import TurnTools
 
 FALLBACK_REPLY = (
     "I couldn't complete that request. Please try rephrasing it, or ask me to open a ticket for a specialist."
@@ -42,6 +44,7 @@ class TurnContext:
     loop: LoopContext
     trace: TurnTrace
     customer_context: str
+    sanitizer: ReplySanitizer
     status: TurnStatus = TurnStatus.ERROR
     reply: str = ""
     citations: tuple[Citation, ...] = ()
@@ -50,6 +53,7 @@ class TurnContext:
 
 class SessionState(TypedDict, total=False):
     history: Annotated[list[dict[str, Any]], operator.add]
+    notes: list[dict[str, Any]]  # exchanges since the last turn that the model did not take part in
     message: str
 
 
@@ -68,24 +72,21 @@ def _guarded(name: str, node: Any) -> Any:
     return run
 
 
+def clean_chunks(chunks: Sequence[Chunk]) -> list[Chunk]:
+    """Documents are third-party text too. The same cleaned chunks feed the prompt, history and citations."""
+    cleaned = []
+    for chunk in chunks:
+        if redact(chunk.chunk_id)[1]:
+            continue
+        title, heading, text = (redact(part)[0] for part in (chunk.title, chunk.heading, chunk.text))
+        cleaned.append(replace(chunk, title=title, heading=heading, text=text))
+    return cleaned
+
+
 def _retrieve(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
-    ctx.chunks = ctx.index.search(state["message"], ctx.principal.role)
+    ctx.chunks = clean_chunks(ctx.index.search(state["message"], ctx.principal.role))
     ctx.trace.retrieved_doc_ids = tuple(dict.fromkeys(c.doc_id for c in ctx.chunks))
     return {}
-
-
-def _clean(message: Message) -> Message:
-    if message.role != "assistant":
-        return message
-
-    def clean(block: Block) -> Block:
-        if isinstance(block, TextBlock):
-            return TextBlock(text=redact(block.text)[0])
-        if isinstance(block, ToolUseBlock):
-            return block.model_copy(update={"input": redact_strings(block.input)})
-        return block
-
-    return Message(role="assistant", content=tuple(clean(b) for b in message.content))
 
 
 def find_citations(reply: str, chunks: Sequence[Chunk]) -> tuple[Citation, ...]:
@@ -95,19 +96,20 @@ def find_citations(reply: str, chunks: Sequence[Chunk]) -> tuple[Citation, ...]:
 
 
 def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
-    history = [Message.model_validate(m) for m in state.get("history", [])]
+    notes = state.get("notes", [])
+    history = [Message.model_validate(m) for m in (*state.get("history", []), *notes)]
     context = None if history else ctx.customer_context
     asked = user_message(state["message"], ctx.chunks, context)
     outcome: Outcome
     try:
-        outcome, raw = run_loop([*history, asked], ctx.loop)
+        outcome, replies = run_loop([*history, asked], ctx.loop)
     finally:
         ctx.trace.llm_calls.extend(ctx.loop.calls)
-    added = [_clean(m) for m in raw]
+    added = list(replies)
 
     if outcome == "refused":
         ctx.status, ctx.reply = TurnStatus.PROVIDER_REFUSAL, REFUSAL_REPLY
-        return {}  # keeping the message would make later turns fail the same way
+        return {"history": notes}  # keeping the message would make later turns fail the same way
     if outcome == "limit":
         ctx.status, ctx.reply = TurnStatus.FALLBACK, FALLBACK_REPLY
         added.append(Message(role="assistant", content=(TextBlock(text=FALLBACK_REPLY),)))
@@ -115,7 +117,7 @@ def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
         ctx.reply = added[-1].text
         ctx.citations = find_citations(ctx.reply, ctx.chunks)
         ctx.status = TurnStatus.AWAITING_CONFIRMATION if ctx.tools.staged else TurnStatus.ANSWERED
-        leaked = redact(raw[-1].text)[1]
+        leaked = sorted(ctx.sanitizer.found)
         ctx.trace.verdicts.append(
             GuardrailVerdict(
                 guardrail="pii",
@@ -125,10 +127,24 @@ def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
                 latency_ms=0.0,
             )
         )
-    return {"history": [m.model_dump(mode="json") for m in (asked, *added)]}
+    return {"history": [*notes, *(m.model_dump(mode="json") for m in (asked, *added))]}
+
+
+def note(user: str, assistant: str) -> list[dict[str, Any]]:
+    """An exchange the model did not take part in, to be added to the conversation before the next turn."""
+    return [
+        Message(role="user", content=(TextBlock(text=user),)).model_dump(mode="json"),
+        Message(role="assistant", content=(TextBlock(text=assistant),)).model_dump(mode="json"),
+    ]
 
 
 class SessionGraph:
+    """Conversation state. `gateway.db` decides which checkpoint is current.
+
+    The two databases cannot commit together, so every turn starts from the checkpoint that the last finished
+    turn recorded. A turn that crashed or failed leaves a checkpoint nobody points to.
+    """
+
     def __init__(self, path: str) -> None:
         self._conn = sqlite3.connect(path, check_same_thread=False)
         graph = StateGraph(SessionState, context_schema=TurnContext)
@@ -137,29 +153,29 @@ class SessionGraph:
         graph.add_edge(START, "retrieve")
         graph.add_edge("retrieve", "turn")
         graph.add_edge("turn", END)
-        self._graph = graph.compile(checkpointer=SqliteSaver(self._conn))
+        self._saver = SqliteSaver(self._conn)
+        self._graph = graph.compile(checkpointer=self._saver)
 
     @staticmethod
-    def _config(session_id: str) -> RunnableConfig:
-        return {"configurable": {"thread_id": session_id}}
+    def _config(session_id: str, checkpoint_id: str | None = None) -> RunnableConfig:
+        at = {"checkpoint_id": checkpoint_id} if checkpoint_id else {}
+        return {"configurable": {"thread_id": session_id, **at}}
 
-    def run(self, session_id: str, message: str, ctx: TurnContext) -> None:
-        self._graph.invoke({"message": message}, self._config(session_id), context=ctx)
+    def run(self, session: Session, message: str, ctx: TurnContext) -> str:
+        """Returns the new checkpoint. It counts for nothing until the caller records it."""
+        if session.checkpoint_id is None:
+            self._saver.delete_thread(session.session_id)  # left over from a first turn that failed
+        state = {"message": message, "notes": list(session.notes)}
+        self._graph.invoke(state, self._config(session.session_id, session.checkpoint_id), context=ctx)
+        latest = self._graph.get_state(self._config(session.session_id)).config
+        return latest["configurable"]["checkpoint_id"]
 
-    def append_exchange(self, session_id: str, user: str, assistant: str) -> None:
-        messages = [
-            Message(role="user", content=(TextBlock(text=user),)),
-            Message(role="assistant", content=(TextBlock(text=assistant),)),
-        ]
-        self._graph.update_state(
-            self._config(session_id),
-            {"history": [m.model_dump(mode="json") for m in messages]},
-            as_node="turn",
-        )
-
-    def history(self, session_id: str) -> list[Message]:
-        values = self._graph.get_state(self._config(session_id)).values
-        return [Message.model_validate(m) for m in values.get("history", [])]
+    def history(self, session: Session) -> list[Message]:
+        history: list[Any] = []
+        if session.checkpoint_id:
+            state = self._graph.get_state(self._config(session.session_id, session.checkpoint_id))
+            history = state.values.get("history", [])
+        return [Message.model_validate(m) for m in (*history, *session.notes)]
 
     def close(self) -> None:
         self._conn.close()

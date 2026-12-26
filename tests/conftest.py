@@ -30,6 +30,8 @@ def make_service(tmp_path: Path, bank: Bank, clock: ManualClock) -> Iterator[Cal
     made: list[ChatService] = []
 
     def make(respond: Respond, **overrides) -> ChatService:
+        for earlier in made:
+            earlier.close()
         options = {"bank": bank, "clock": clock, "ids": IdGenerator()} | overrides
         service = ChatService(Settings(data_dir=tmp_path), ScriptedProvider(respond), **options)
         made.append(service)

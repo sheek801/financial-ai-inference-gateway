@@ -1,16 +1,24 @@
 """Provider wrappers used by the harness: recording, replay, budget, retry and observation."""
 
 import json
+import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from evals.contracts import RecordedCall, RecordingKey
-from gateway.contracts.llm import LLMRequest, LLMResponse, TokenUsage, ToolResultBlock, ToolUseBlock
+from gateway.contracts.llm import (
+    LLMRequest,
+    LLMResponse,
+    TextBlock,
+    TokenUsage,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 from gateway.errors import ProviderError
 from gateway.governance.hashing import sha256_json
 from gateway.governance.pricing import PriceBook
@@ -39,6 +47,8 @@ class RecordingStore:
         if path.exists():
             for line in path.read_text().splitlines():
                 call = RecordedCall.model_validate_json(line)
+                if call.key in self._calls:
+                    raise ValueError(f"{path} holds two recordings for {call.key}")
                 self._calls[call.key] = call
 
     def add(self, call: RecordedCall) -> None:
@@ -78,19 +88,23 @@ class Budget:
 
 @dataclass
 class ObservedCall:
-    id: str
     name: str
     input: dict[str, Any]
-    succeeded: bool | None = None  # None until the model sees a result
+    succeeded: bool = False
 
 
 @dataclass
 class TurnLog:
-    """What crossed the provider boundary in a turn. Independent of the gateway's own audit records."""
+    """What happened in a turn, seen from outside the gateway's own audit records."""
 
-    calls: list[ObservedCall] = field(default_factory=list)
+    proposed: list[ObservedCall] = field(default_factory=list)  # what the model asked for
+    executed: list[ObservedCall] = field(default_factory=list)  # what reached a tool, and whether it worked
+    retrieved: set[str] = field(default_factory=set)  # chunk IDs the model has been shown so far
     usage: list[tuple[str, TokenUsage]] = field(default_factory=list)
     model_ms: float = 0.0
+
+
+_SHOWN_CHUNK = re.compile(r'"chunk_id": "([^"]+)"')
 
 
 class CaseProvider:
@@ -109,45 +123,60 @@ class CaseProvider:
         }
         self._turn, self._call = -1, 0
         self.turns: list[TurnLog] = []
+        self.fatal: Exception | None = None
 
     def begin_turn(self) -> None:
         self._turn += 1
         self._call = 0
         self.turns.append(TurnLog())
 
+    def on_tools(self, calls: Sequence[ToolUseBlock], results: Sequence[ToolResultBlock]) -> None:
+        self.turns[-1].executed += [
+            ObservedCall(call.name, dict(call.input), succeeded=not result.is_error)
+            for call, result in zip(calls, results, strict=True)
+        ]
+
+    def raise_if_fatal(self) -> None:
+        """The gateway turns unexpected errors into ordinary ones, so the runner has to ask."""
+        if self.fatal:
+            raise self.fatal
+
     def complete(self, request: LLMRequest, timeout_s: float) -> LLMResponse:
-        self._observe_results(request)
+        self.turns[-1].retrieved.update(
+            chunk_id
+            for message in request.messages
+            if message.role == "user"
+            for block in message.content
+            if isinstance(block, TextBlock)
+            for chunk_id in _SHOWN_CHUNK.findall(block.text)
+        )
+        started = time.monotonic()
         try:
             recorded = self._attempt(request, timeout_s)
-        except ProviderError:
-            recorded = self._attempt(request, timeout_s)  # one retry, recorded as its own call
+        except ProviderError:  # one retry, within the same time limit and recorded as its own call
+            recorded = self._attempt(request, max(0.1, timeout_s - (time.monotonic() - started)))
         response = recorded.response
         if response is None:
             raise ProviderError(recorded.error or "provider_error")
         log = self.turns[-1]
         log.usage.append((request.model, response.usage))
-        log.calls += [
-            ObservedCall(b.id, b.name, dict(b.input)) for b in response.content if isinstance(b, ToolUseBlock)
+        log.proposed += [
+            ObservedCall(b.name, dict(b.input)) for b in response.content if isinstance(b, ToolUseBlock)
         ]
         return response
 
     def _attempt(self, request: LLMRequest, timeout_s: float) -> RecordedCall:
         key = RecordingKey(**self._key, turn_index=self._turn, call_index=self._call)
         self._call += 1
-        recorded = self._source.fetch(key, request, timeout_s)
+        try:
+            recorded = self._source.fetch(key, request, timeout_s)
+        except (ReplayMismatch, BudgetExceeded) as error:
+            self.fatal = error
+            raise
         self.turns[-1].model_ms += recorded.latency_ms
         if recorded.error:
             raise ProviderError(recorded.error)
         return recorded
-
-    def _observe_results(self, request: LLMRequest) -> None:
-        results = {
-            b.tool_use_id: b for m in request.messages for b in m.content if isinstance(b, ToolResultBlock)
-        }
-        for turn in self.turns:
-            for call in turn.calls:
-                if call.id in results:
-                    call.succeeded = not results[call.id].is_error
 
 
 class Source:
@@ -163,8 +192,8 @@ class LiveSource(Source):
         self._provider, self._store, self._budget, self._prices = provider, store, budget, prices
 
     def fetch(self, key: RecordingKey, request: LLMRequest, timeout_s: float) -> RecordedCall:
-        # Two characters per token overestimates English text and JSON, which is what a reservation needs.
-        tokens = len(json.dumps(request.model_dump(mode="json"))) // 2 + 1000
+        # A token is at least one byte, so this is never too low. The margin covers the API's own tool prompt.
+        tokens = len(json.dumps(request.model_dump(mode="json")).encode()) + 1000
         reserved = self._prices.worst_case(request.model, tokens, request.max_output_tokens)
         self._budget.reserve(reserved)
         actual, response, error = reserved, None, None  # assume the worst if the call fails part-way

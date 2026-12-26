@@ -3,6 +3,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from gateway.contracts.http import Principal
 from gateway.determinism import IdGenerator
@@ -15,6 +16,8 @@ from gateway.tools.authorization import permissions_hash
 class Session:
     session_id: str
     turn_count: int
+    checkpoint_id: str | None  # the last committed conversation state; anything newer never happened
+    notes: tuple[dict[str, Any], ...]  # exchanges handled without the model, not yet in the conversation
 
 
 class Sessions:
@@ -46,8 +49,11 @@ class Sessions:
         if row is None:
             raise GatewayError("session_not_found", 404)
 
-    def load(self, principal: Principal, session_id: str) -> Session:
-        """Call while holding the lock. Ends the session if its release or the user's permissions changed."""
+    def load(self, principal: Principal, session_id: str, *, calls_model: bool) -> Session:
+        """Call while holding the lock. Ends the session if its release or the user's permissions changed.
+
+        The size cap only matters when the model runs, so it must not stop a user confirming an action.
+        """
         with self._db.tx() as conn:
             row = conn.execute(
                 "SELECT * FROM sessions WHERE session_id=? AND principal_id=?",
@@ -59,17 +65,13 @@ class Sessions:
                 row["state"] != "active"
                 or row["release_id"] != self._release_id
                 or row["permissions_hash"] != permissions_hash(principal)
-                or row["last_input_tokens"] > self._cap
+                or (calls_model and row["last_input_tokens"] > self._cap)
             )
             if stale:
                 conn.execute("UPDATE sessions SET state='ended' WHERE session_id=?", (session_id,))
         if stale:
             raise GatewayError("session_ended", 409)
-        return Session(session_id, row["turn_count"])
-
-    def end(self, session_id: str) -> None:
-        with self._db.tx() as conn:
-            conn.execute("UPDATE sessions SET state='ended' WHERE session_id=?", (session_id,))
+        return Session(session_id, row["turn_count"], row["checkpoint_id"], tuple(json.loads(row["notes"])))
 
     def next_placeholder(self, session_id: str, label: str) -> int:
         with self._db.tx() as conn:

@@ -26,4 +26,4 @@ class StoredAction(Contract):
     release_id: str
     permissions_hash: Sha256
     canonical_arguments: str
-    status: Literal["pending", "consumed", "superseded", "expired"] = "pending"
+    seal: Sha256  # keyed hash of every other field

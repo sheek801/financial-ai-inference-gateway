@@ -48,7 +48,7 @@ def test_planted_pii_in_a_message(make_service, alice, tmp_path, caplog):
         assert_clean(request.model_dump_json())
     assert_clean(stored_bytes(tmp_path))
     assert_clean(caplog.text)
-    assert response.message == "Noted (ending 8821), a***@example.com, (ending 0132)."
+    assert response.message == "Noted (ending 8821), a***@***, (ending 0132)."
 
 
 def test_pii_in_a_merchant_memo_and_in_the_model_reply(make_service, alice, tmp_path):

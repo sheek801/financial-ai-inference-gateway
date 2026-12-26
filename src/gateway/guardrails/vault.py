@@ -50,10 +50,10 @@ class Vault:
             if value is None:
                 return "(details no longer available)"
             if match[1] == "EMAIL":
-                return f"{value[0]}***@{value.partition('@')[2]}"
+                return f"{value[0]}***@***"  # a domain can identify someone too
             return f"(ending {value[-4:]})"
 
-        return PLACEHOLDER.sub(mask, redact(text)[0])
+        return redact(PLACEHOLDER.sub(mask, redact(text)[0]))[0]
 
     def forget(self, session_id: str) -> None:
         with self._lock:

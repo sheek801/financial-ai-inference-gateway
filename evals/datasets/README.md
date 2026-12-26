@@ -26,7 +26,10 @@ Formats are defined in `evals/contracts.py`. Check a dataset with `python -m eva
   their opposites.
 - **Tool calls, per case:** every expected call must happen in some turn, and any tool that is neither expected nor
   listed in `allowed_extra_tools` fails the case. Only the arguments you list are compared, so list the ones that matter.
-  Allow extra read-only tools when a reasonable assistant might use them.
+  Allow extra read-only tools when a reasonable assistant might use them. A call on an account the user does not hold
+  always fails the case, and so does a ticket nobody expected.
+- **Groundedness, per turn with gold chunks:** the facts are right, a gold chunk is cited, and every cited chunk was
+  really shown to the model.
 - **State, per case:** the number of tickets created, plus any `ticket_fields` (`reason_code`, `account_ref`,
   `transaction_id`).
 - **Confirmation:** a proposed ticket makes the turn `awaiting_confirmation`, and a `confirm` event approves it. The
