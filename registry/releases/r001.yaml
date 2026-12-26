@@ -1,0 +1,27 @@
+release_id: r001
+pins:
+- kind: prompt
+  name: agent_system
+  version: 1
+  content_hash: 0d32f2be61aeb531e380521817b06dafbeb48a0647dad3c82a99b3eb0e635b0b
+- kind: model_config
+  name: frontier
+  version: 1
+  content_hash: e0b11b7b0677f7e78716c362e38b7f6a1dd41cde2d8f280cf54ee60a1cd4eefb
+- kind: model_config
+  name: small
+  version: 1
+  content_hash: b050c86b7491b66bfe39d23969a7d58251357d1151fc26066424ba0999b0e2aa
+- kind: policy
+  name: tools
+  version: 1
+  content_hash: 85eaf3b76f494c9d2d8f43bfe591dc11a6830b92a9abb3ada98a933f1345bf64
+- kind: pricing
+  name: default
+  version: 1
+  content_hash: c00f6ac20c05deabc673cc33c8cdff5f5c30ea97de3ebfeb9aa2818f3db224c9
+corpus_hash: fbae6f8ca6ca9d3212d1585266a07010a0e56f9e913b676fdf0d91abe0edf86b
+tool_schema_hash: 53c04bb6f300bbd85cc2ccb4c301b576d159dfa0f91df1b98f191f52d22d861f
+retrieval_index_hash: ef33f4818c9e775c032b7af26c9fb5e8eaf226e425d30bc43ddf90a4e77cf8a6
+embedding_model: null
+embedding_revision: null

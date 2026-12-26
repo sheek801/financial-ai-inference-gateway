@@ -1,0 +1,66 @@
+import hashlib
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from gateway.api.app import create_app
+from gateway.api.auth import ApiKeys
+from tests.support import TICKET, say, script, use
+
+AUTH = {"Authorization": "Bearer alice-key"}
+
+
+@pytest.fixture
+def client(make_service, bank):
+    service = make_service(script(use(TICKET), say("Please confirm the ticket.")))
+    keys = ApiKeys({hashlib.sha256(b"alice-key").hexdigest(): "cust_alice"}, bank)
+    with TestClient(create_app(service, keys), raise_server_exceptions=False) as client:
+        yield client
+
+
+def body(**fields):
+    return {"idempotency_key": str(uuid.uuid4())} | fields
+
+
+def test_ticket_over_http(client):
+    first = client.post("/v1/chat", headers=AUTH, json=body(message="Open a ticket")).json()
+    assert first["status"] == "awaiting_confirmation"
+    confirmed = client.post(
+        "/v1/chat",
+        headers=AUTH,
+        json=body(session_id=first["session_id"], confirm_action_id=first["pending_action"]["action_id"]),
+    )
+    assert confirmed.status_code == 200 and "tkt_" in confirmed.json()["message"]
+
+
+@pytest.mark.parametrize(
+    "headers", [{}, {"Authorization": "Bearer nope"}, {"Authorization": "Basic alice-key"}]
+)
+def test_authentication_is_required(client, headers):
+    response = client.post("/v1/chat", headers=headers, json=body(message="Hi"))
+    assert (response.status_code, response.json()) == (401, {"error": {"code": "unauthenticated"}})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"email": "alice.moreno@example.com"},
+        {"alice.moreno@example.com": "x"},
+        {"session_id": "4111111111111111"},
+        {"principal_id": "cust_bob"},
+        {"role": "ops_agent"},
+        {"config": "frontier_unguarded"},
+        {"confirm_action_id": "act_" + "a" * 22},
+    ],
+)
+def test_invalid_requests_are_rejected_without_echoing_input(client, bad):
+    response = client.post("/v1/chat", headers=AUTH, json=body(message="Hi") | bad)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert not any(str(v) in response.text for v in (*bad.values(), "alice.moreno@example.com"))
+
+
+def test_malformed_json_is_not_echoed(client):
+    response = client.post("/v1/chat", headers=AUTH, content='{"message": "4111111111111111')
+    assert response.status_code == 422 and "4111" not in response.text
