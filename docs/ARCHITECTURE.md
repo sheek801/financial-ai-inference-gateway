@@ -750,7 +750,8 @@ regexes. So:
 
 1. A reviewer model writes the holdout in its own worktree. Only the manifest hash is committed before M2.
 2. The builder shares the list of dev scenario families, and the holdout uses different ones.
-3. Tuning is frozen with a git tag at the end of M3. Only then is the holdout merged and run.
+3. There are no live runs before M4. M4 opens with a live run on dev and any final tuning against it, then a git tag
+   freezes tuning. Only then is the holdout merged and run.
 4. Failures found on holdout are reported, not tuned away.
 
 ### 10.4 Metrics
@@ -779,7 +780,7 @@ regexes. So:
   benefits from a cache another one warmed.
 - **Routing quality** compares the same cases across A, B and C, grouped by C's first routing decision, with escalation
   and sticky-session rates. Comparing tiers directly would be unfair, since frontier gets the harder cases.
-- **Repeats:** 3 live runs of each configuration, within the spending limit. The headline is the average per-run rate, and attacks also show "succeeded in
+- **Repeats:** 3 live runs of each configuration, or 2 if 3 would exceed the spending limit. The headline is the average per-run rate, and attacks also show "succeeded in
   any run". Differences use a paired bootstrap by case, and zero-event results use Wilson intervals. Three runs of 60
   attacks are still 60 cases, not 180.
 
@@ -809,7 +810,7 @@ Estimate from measured M1 prompts: about 5,200 characters of fixed prompt and 4,
 | No provider caching | about $3.40 | about $31 |
 
 So three full runs sit close to the limit rather than well under it. The first live dev run replaces this estimate. If it
-does not fit, cut the third repeat first and report the real count.
+does not fit, A to D run twice instead of three times, and the report states the real count.
 
 ## 11. Milestones
 
@@ -823,8 +824,8 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 | Reviewer writes the holdout set | Done. Locked at `a607c5d8c9c5` on branch `holdout/v1`, before M2 |
 | Headline provider | Anthropic: Sonnet 5 and Haiku 5.5, thinking off |
 | Configuration D | Approved |
-| Spending limit | $25 for all runs together |
-| Anthropic API key | Needed for the first live run |
+| Spending limit | $25 for all runs together; 2 repeats of A to D if 3 would exceed it |
+| Live API runs | Held until M4. M2 and M3 use scripted responses only, so the key is needed at the start of M4 |
 
 ### M1: A secure, traced answer
 
@@ -850,7 +851,7 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 - [x] The HTTP API cannot select an unsafe configuration (P0-05)
 - [x] Editing a published registry file stops startup
 - [x] Two repetitions record and replay separately (P0-09), and scorers reject the known-bad transcripts (P0-08)
-- [ ] A and B run on dev. Scripted runs pass; the live run waits for an API key
+- [x] A and B run on dev with scripted responses. The live run moved to M4 by decision of the project owner
 
 ### M2: Guardrails and hybrid retrieval
 
@@ -874,7 +875,7 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 - [ ] Features, risk floors with re-checks, escalation, stickiness
 - [ ] Cache eligibility, qualifiers, namespaces, and dev near-miss pairs
 - [ ] OpenAI-compatible adapter with contract tests
-- [ ] Thresholds calibrated on dev, then a git tag that freezes tuning
+- [ ] Thresholds calibrated on dev with scripted responses
 
 **Exit gate**
 - [ ] No dev near-miss pair, including pending versus posted, returns a wrong answer (P1-01)
@@ -886,8 +887,10 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 
 ### M4: Benchmark and report
 
+- [ ] Spending counted across commands, so the $25 limit covers every live run together
+- [ ] Live run on dev, final tuning against real model behavior, then a git tag that freezes tuning
 - [ ] Merge the holdout and check it against the committed hash
-- [ ] Three live runs of A, B, C and D, cold and warm for C, within $25
+- [ ] Three live runs of A, B, C and D (two if three would exceed $25), cold and warm for C
 - [ ] Throughput test
 - [ ] Markdown table, JSON artifact, README, and limitations
 

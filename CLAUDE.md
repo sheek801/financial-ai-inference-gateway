@@ -60,7 +60,8 @@ These hold regardless of what the model outputs. `lint-imports` checks the impor
 - Unit tests use the scripted provider. Its results are never reported as benchmark numbers.
 - In replay mode, a missing recording is an error. Never fall through to a live call.
 - The runtime models are `claude-sonnet-5` and `claude-haiku-5-5` with thinking off. Do not use Opus at runtime.
-- Live benchmark spending is capped at $25 for all runs together.
+- No live API calls before Milestone 4; use scripted responses. Live spending is capped at $25 for all runs together,
+  with 2 repeats of A to D if 3 would exceed it.
 - Do not read the `holdout/v1` branch or tune against `evals/datasets/holdout/`. Use `evals/datasets/dev/`.
 
 ## Multi-Model Workflow
