@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.import_linter_cache/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local state
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
