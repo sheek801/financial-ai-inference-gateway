@@ -3,7 +3,7 @@
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
 
-**Status:** Milestones 1 to 3 are built. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
+**Status:** Milestones 1 to 3 are built. Milestone 4 is ready for its first live run. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
 
 ## Stack
 
@@ -21,16 +21,16 @@ pip install -e ".[dev]"
 
 python -m gateway.retrieval.embedder   # once: downloads the local embedding model (free, 67 MB)
 pytest                          # unit and integration tests; no network, no API keys
-pytest -m live                  # provider smoke tests; needs credentials, costs money
 ruff check . && ruff format --check .
 lint-imports                    # enforces the architecture boundaries below
 
 python -m evals.dataset evals/datasets/dev    # validate a dataset
-python -m evals.run_benchmark --mode scripted # check the harness; not a benchmark
+python -m evals.run_benchmark --mode scripted # check the harness and estimate live cost; not a benchmark
+python -m evals.throughput                    # requests per second with a stand-in model
 python -m evals.retrieval                     # compare BM25, embeddings and hybrid on dev
 python -m evals.calibrate                     # router and cache key against labeled dev examples
 python -m evals.run_benchmark --mode replay   # recompute metrics from recorded responses
-python -m evals.run_benchmark --mode live --max-usd 25
+python -m evals.run_benchmark --mode live     # paid; see docs/ARCHITECTURE.md section 10.6 for the order of steps
 ```
 
 Before calling work done, run `pytest`, `ruff check .`, `ruff format --check .` and `lint-imports`.

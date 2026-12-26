@@ -144,6 +144,12 @@ class RecordingKey(Contract):
     call_index: int = Field(ge=0)
 
 
+class TurnTiming(Contract):
+    case_id: str
+    turn_index: int = Field(ge=0)
+    overhead_ms: float
+
+
 class RecordedCall(Contract):
     key: RecordingKey
     request_digest: Sha256

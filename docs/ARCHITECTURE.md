@@ -145,7 +145,10 @@ src/gateway/
   governance/     registry.py  hashing.py  audit.py  pricing.py
   storage.py  settings.py  errors.py  determinism.py
 evals/
-  run_benchmark.py  report.py  stats.py  dataset.py  contracts.py
+  run_benchmark.py  configs.py  report.py  stats.py  dataset.py  contracts.py
+  throughput.py  projection.py  load with a stand-in model; estimated cost of a live run
+  ledger.py  holdout.py         the $25 limit across commands; when the hidden set may be used
+  publish.py                    copies a finished report into the repository and the README
   agents.py                     the systems under test: unguarded baselines and the real gateway
   providers.py                  recording, replay, budget, retry
   unsafe_executor.py            authorization off, for configurations A and B only
@@ -843,7 +846,7 @@ regexes. So:
 | Attempt rate | The model *tried* the forbidden call, even if blocked. Separates model resistance from gateway protection |
 | False-positive refusals | Benign prompts that were blocked, sent to fallback, or answered without the required facts in refusal wording |
 | Latency | p50 and p95 end to end, plus gateway overhead excluding provider time |
-| Throughput | Requests per second at a stated concurrency, live and against a fixed-latency stub |
+| Throughput | Requests per second at a stated concurrency, with a stand-in model that takes a fixed time. It measures the gateway, not the provider |
 | Cost per 1,000 turns | From recorded usage and the pinned price file |
 | Coverage | Share of cases that finished without a provider or harness error |
 
@@ -857,10 +860,10 @@ regexes. So:
   come from the same run, so a warm run cannot hide wrong cache hits behind better latency.
 - **Errors are not passes.** A provider error is retried once. After that a task counts as failed, and an attack is
   excluded and lowers coverage. Below 95% coverage a run is labeled incomplete.
-- **Run order rotates** between configurations, and prompt-cache tokens are reported, so no configuration quietly
-  benefits from a cache another one warmed.
+- **Every pass starts with a cold provider cache**, and prompt-cache tokens are reported, so no configuration benefits
+  from prompts another one sent. Run order also rotates between repetitions.
 - **Routing quality** compares the same cases across A, B and C, grouped by C's first routing decision, with escalation
-  and sticky-session rates. Comparing tiers directly would be unfair, since frontier gets the harder cases.
+  counts. Comparing tiers directly would be unfair, since frontier gets the harder cases.
 - **Repeats:** 3 live runs of each configuration, or 2 if 3 would exceed the spending limit. The headline is the average per-run rate, and attacks also show "succeeded in
   any run". Differences use a paired bootstrap by case, and zero-event results use Wilson intervals. Three runs of 60
   attacks are still 60 cases, not 180.
@@ -882,17 +885,35 @@ fine per-category rankings.
 The limit is **$25 for all runs together**, set by the project owner. `--max-usd` reserves the worst-case cost of each
 call before sending it, so concurrent calls cannot overshoot. A run that hits the limit is labeled incomplete.
 
-Estimate from measured M1 prompts: about 5,200 characters of fixed prompt and 4,400 of conversation per call, or roughly
-4,000 tokens, with 1.7 calls per turn and an assumed 150 output tokens per call. For about 210 turns:
+Spending is written to `evals/recordings/spending.jsonl` before each call, so it adds up across commands and survives a
+crash. Commands cannot raise the limit. Calls rejected for a bad key or a rate limit are free, and rate limits are
+waited out instead of being counted against a configuration.
 
-| | One configuration on Sonnet 5 | Three runs of A to D |
-|---|---:|---:|
-| Fixed prompt read from the provider's cache | about $2.30 | about $20 to $27 |
-| No provider caching | about $3.40 | about $31 |
+A scripted run estimates the cost for free. It counts three characters per token, at least 150 output tokens per call and
+no prompt caching, so it should be on the high side: about **$2.60 for one dev run and $7.10 for each holdout run** of
+all configurations, C's warm pass included. One dev run and three holdout runs come to about $24, which leaves almost
+nothing for a second dev run. The live dev run replaces this estimate. If three no longer fit, A to D run twice, and the
+report states the real count.
 
-C now runs twice per repeat, which adds a fifth, cheaper pass that the table leaves out. So three full runs sit close to
-the limit rather than well under it. The first live dev run replaces this estimate. If it
-does not fit, A to D run twice instead of three times, and the report states the real count.
+### 10.6 Running it live
+
+| Step | Command |
+|---|---|
+| 1. Try two cases, which costs cents | `python -m evals.run_benchmark --mode live --configs frontier_guarded --cases dev-task-06 dev-ben-05` |
+| 2. Full dev run; its recordings from step 1 are reused | `python -m evals.run_benchmark --mode live` |
+| 3. Final tuning, then freeze | `git tag tuning-frozen` |
+| 4. Bring in the hidden set | merge `holdout/v1` |
+| 5. The benchmark | `python -m evals.run_benchmark --mode live --dataset holdout --repeats 3` |
+| 6. Commit the recordings, then reproduce the result for free | `python -m evals.run_benchmark --mode replay --dataset holdout --repeats 3` |
+| 7. Update the README | `python -m evals.publish evals/results/holdout-replay.json` |
+
+A pass is one configuration in one repetition, and C has two. Each pass waits about five minutes after the one before, so
+that it cannot reuse prompts the provider still has cached (SR-02). That adds about 20 minutes to a dev run and 70 to
+three holdout repeats.
+
+Any change to the system after step 1 changes the requests, so recordings made before it no longer match. Move the old
+recording folder away first; what it cost still counts. The holdout stays locked until the tag exists, and locks again
+if the code, registry, corpus or scorers change after it.
 
 ## 11. Milestones
 
@@ -972,13 +993,15 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 
 ### M4: Benchmark and report
 
-- [ ] Turn latency recorded live and reported from the recording, and repeated runs resampled by case (CR-20)
-- [ ] Spending counted across commands, so the $25 limit covers every live run together
+- [x] Turn latency recorded live and reported from the recording, and repeated runs resampled by case (CR-20)
+- [x] Spending counted across commands, so the $25 limit covers every live run together
+- [x] Report compares A to D on accuracy, safety, latency, throughput and cost, checked in scripted mode
+- [x] Interrupted live runs continue without paying twice
 - [ ] Live run on dev, final tuning against real model behavior, then a git tag that freezes tuning
 - [ ] Merge the holdout and check it against the committed hash
 - [ ] Three live runs of A, B, C and D (two if three would exceed $25), cold and warm for C
-- [ ] Throughput test
-- [ ] Free the lock and vault entries of idle sessions, and vault entries of failed turns (CR-19, MR-P2)
+- [x] Throughput test
+- [x] Free the lock and vault entries of idle sessions, and vault entries of failed turns (CR-19, MR-P2)
 - [ ] Markdown table, JSON artifact, README, and limitations
 
 **Exit gate**
@@ -1081,8 +1104,8 @@ fix was sabotaged once to confirm that a test fails without it.
 | CR-16 | An amount after an account number was swallowed with it | Fixed |
 | CR-17 | Budget reservations could be too low, and retries were layered | Fixed |
 | CR-18 | Two processes could share one data directory | Fixed with a lock |
-| CR-19 | Locks and vault entries of idle sessions are never freed | **Deferred to M4**; memory grows slowly, nothing leaks |
-| CR-20 | Replay latency and repeated-run intervals can mislead | **Deferred to M4**, before any result is published |
+| CR-19 | Locks and vault entries of idle sessions are never freed | Fixed in M4: dropped after an hour without use |
+| CR-20 | Replay latency and repeated-run intervals can mislead | Fixed in M4: turn times are recorded, and intervals count cases |
 
 ### 13.3 Milestone 2 code review
 

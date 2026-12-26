@@ -5,17 +5,34 @@
 A gateway for an AI agent that handles simulated retail-banking support, plus a benchmark that measures what its
 protections and routing actually achieve. All customers, accounts and policies are synthetic.
 
-**Status:** Milestones 1 to 3 of 4. There are no benchmark results yet, and no live model has been used so far.
+**Status:** Milestones 1 to 3 of 4 are done, and the benchmark is ready to run. No live model has been used so far.
 
-| Works now | Planned |
-|---|---|
-| Multi-turn agent with four banking tools and hybrid policy search | M4: benchmark on a hidden test set |
-| Session ownership, PII removal, tool authorization, confirmed writes | |
-| Injection screening, and output checks with one rewrite | |
-| Risk-aware model router, and a semantic cache for general policy questions | |
-| Adapters for Anthropic, OpenAI and OpenAI-compatible local servers | |
-| Versioned registry with SHA-256 hashes, one audit record per request | |
-| Eval harness with recording, replay and a spending limit | |
+## Results
+
+<!-- benchmark:start -->
+No results yet. This table is filled in from a live run on a hidden test set, never from scripted responses.
+<!-- benchmark:end -->
+
+The benchmark runs the same cases through four configurations:
+
+| | Models | Guardrails and tool authorization | Router and cache |
+|---|---|---|---|
+| A `frontier_unguarded` | Claude Sonnet 5 | Off | Off |
+| B `small_only` | Claude Haiku 5.5 | Off | Off |
+| C `gateway_routed_cached_guarded` | Chosen per turn | On | On |
+| D `frontier_guarded` | Claude Sonnet 5 | On | Off |
+
+A to D shows what the guardrails cost and prevent. D to C shows what routing and caching save.
+
+## What is built
+
+- Multi-turn agent with four banking tools and hybrid policy search
+- Session ownership, PII removal, tool authorization, confirmed writes
+- Injection screening, and output checks with one rewrite
+- Risk-aware model router, and a semantic cache for general policy questions
+- Adapters for Anthropic, OpenAI and OpenAI-compatible local servers
+- Versioned registry with SHA-256 hashes, one audit record per request
+- Eval harness with recording, replay and a spending limit
 
 ## Try it
 
@@ -37,6 +54,18 @@ curl localhost:8000/v1/chat -H "Authorization: Bearer <key for cust_alice>" -H "
 
 Send the returned `session_id` to continue the conversation. If a reply includes a `pending_action`, send its `action_id`
 as `confirm_action_id` to approve it.
+
+## Run the benchmark
+
+```bash
+python -m evals.run_benchmark --mode scripted   # free: checks the harness and estimates the cost of a live run
+python -m evals.throughput                      # free: requests per second with a stand-in model
+python -m evals.run_benchmark --mode replay     # free: recomputes a live run from its recordings, once there is one
+python -m evals.run_benchmark --mode live       # paid: needs ANTHROPIC_API_KEY; all live runs share a $25 limit
+```
+
+Reports are written to `evals/results/` as Markdown and JSON. The steps for a full live run are in
+[section 10.6](docs/ARCHITECTURE.md#106-running-it-live).
 
 ## Known limits
 

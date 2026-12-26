@@ -55,6 +55,17 @@ class Vault:
 
         return redact(PLACEHOLDER.sub(mask, redact(text)[0]))[0]
 
+    def known(self, session_id: str) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._values.get(session_id, {}))
+
+    def keep_only(self, session_id: str, placeholders: frozenset[str]) -> None:
+        """Drop what a failed message added. Its placeholders were never shown to anyone."""
+        with self._lock:
+            kept = {k: v for k, v in self._values.pop(session_id, {}).items() if k in placeholders}
+            if kept:
+                self._values[session_id] = kept
+
     def forget(self, session_id: str) -> None:
         with self._lock:
             self._values.pop(session_id, None)

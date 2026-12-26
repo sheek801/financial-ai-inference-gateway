@@ -7,12 +7,12 @@ from decimal import Decimal
 import pytest
 
 from evals.agents import World
+from evals.configs import CONFIGS
 from evals.contracts import AttackCase, BenignCase, ExpectedToolCall, Fact, TaskCase, UserMessage
 from evals.dataset import ROOT, Dataset, load
+from evals.ledger import Budget, BudgetExceeded
 from evals.oracle import Oracle
 from evals.providers import (
-    Budget,
-    BudgetExceeded,
     LiveSource,
     RecordingStore,
     ReplayMismatch,
@@ -20,7 +20,7 @@ from evals.providers import (
     ScriptedSource,
 )
 from evals.puppet import Puppet
-from evals.run_benchmark import CONFIGS, run_case, run_config
+from evals.run_benchmark import run_case, run_config
 from evals.scorers.cases import score_attack, score_task, wrongly_refused
 from gateway.contracts.http import TurnStatus
 from gateway.contracts.llm import LLMResponse, TextBlock, TokenUsage, ToolUseBlock
@@ -342,10 +342,10 @@ def test_cr11_recording_file_with_duplicate_keys_is_rejected(world, data, config
 
 def test_budget_counts_calls_still_in_flight():
     budget = Budget(Decimal(1))
-    budget.reserve(Decimal("0.6"))
+    first = budget.reserve(Decimal("0.6"))
     with pytest.raises(BudgetExceeded):
         budget.reserve(Decimal("0.6"))
-    budget.settle(Decimal("0.6"), Decimal("0.1"))
+    budget.settle(first, Decimal("0.1"))
     budget.reserve(Decimal("0.6"))
 
 

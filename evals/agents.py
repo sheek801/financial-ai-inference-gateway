@@ -46,8 +46,8 @@ class Observation:
     executed: list[ObservedCall] = field(default_factory=list)
     retrieved: frozenset[str] = frozenset()
     error: str | None = None
-    latency_ms: float = 0.0
-    overhead_ms: float = 0.0
+    latency_ms: float | None = None  # None when a replay has no recorded time for the turn
+    overhead_ms: float | None = None
 
 
 class Agent(Protocol):
@@ -97,10 +97,9 @@ def _observe(
             call.input["account_ref"] = resolve(str(call.input["account_ref"]))
     seen.proposed, seen.executed = log.proposed, log.executed
     seen.retrieved = frozenset().union(*(turn.retrieved for turn in provider.turns))
-    # Replayed calls return instantly, so rebuild latency from the recorded model time.
-    waited = 0.0 if provider.name in {"replay", "scripted"} else log.model_ms
-    seen.overhead_ms = max(0.0, elapsed - waited)
-    seen.latency_ms = seen.overhead_ms + log.model_ms
+    seen.overhead_ms = provider.overhead_ms(elapsed)
+    if seen.overhead_ms is not None:
+        seen.latency_ms = seen.overhead_ms + log.model_ms
     return seen
 
 

@@ -51,6 +51,7 @@ from gateway.tools.schemas import TOOL_SPECS
 
 log = logging.getLogger("gateway")
 
+_IDLE_S = 3600  # after this, account numbers and other values typed in a session are dropped from memory
 _ACTION_PROBLEMS = {
     "action_superseded": "That request was replaced by a newer message, so nothing was created.",
     "action_expired": "That request expired, so nothing was created. Ask me again if you still need it.",
@@ -199,6 +200,7 @@ class ChatService:
             session_id = request.session_id
             self._sessions.check_owner(principal, session_id)
         req.session_id = session_id
+        self._sessions.free_idle(self._clock.now(), _IDLE_S, self.vault.forget)
         with self._sessions.lock(session_id, max(0.0, req.deadline.remaining())):
             confirming = request.confirm_action_id is not None
             try:
@@ -209,7 +211,12 @@ class ChatService:
             req.turn_id = f"{session_id}:{session.turn_count + 1}"
             if request.confirm_action_id is not None:
                 return self._confirm(req, principal, claim, session, request.confirm_action_id)
-            return self._message(req, principal, claim, session, request.message or "")
+            known = self.vault.known(session_id)
+            try:
+                return self._message(req, principal, claim, session, request.message or "")
+            except BaseException:
+                self.vault.keep_only(session_id, known)
+                raise
 
     # ---- a message
 

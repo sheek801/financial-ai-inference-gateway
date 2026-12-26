@@ -87,3 +87,49 @@ def test_placeholder_is_never_reused_after_a_restart(make_service, alice):
     second = make_service(lambda _: say("About <ACCT_1> and <ACCT_2>."))
     response = ask(second, alice, "Now use account 400012349907", session)
     assert response.message == "About (details no longer available) and (ending 9907)."
+
+
+def test_cr19_idle_sessions_leave_memory(make_service, alice, clock):
+    service = make_service(lambda _: say("Noted."))
+    idle = ask(service, alice, "My account number is 4417 2210 9983").session_id
+    ask(service, alice, "Hello")  # the first request after it notes that it is unused
+    clock.advance(3599)
+    ask(service, alice, "Hello")
+    assert service.vault.known(idle)
+    clock.advance(1)
+    ask(service, alice, "Hello")
+    assert not service.vault.known(idle) and idle not in service._sessions._locks
+    assert ask(service, alice, "Hello again", idle).message == "Noted."  # the conversation itself goes on
+
+
+def test_cr19_using_a_session_restarts_its_idle_time(make_service, alice, clock):
+    service = make_service(lambda _: say("Noted."))
+    session = ask(service, alice, "My account number is 4417 2210 9983").session_id
+    for _ in range(3):
+        clock.advance(2000)
+        ask(service, alice, "Hello", session)
+        ask(service, alice, "Hello")
+    assert service.vault.known(session)
+
+
+def test_mr_p2_a_failed_turn_leaves_nothing_in_the_vault(make_service, alice):
+    replies = iter([say("Noted."), None])
+    service = make_service(lambda _: next(replies) or 1 / 0)
+    session = ask(service, alice, "My account number is 4417 2210 9983").session_id
+    before = service.vault.known(session)
+    with pytest.raises(GatewayError):
+        ask(service, alice, "Write to me at someone@example.com", session)
+    assert service.vault.known(session) == before != frozenset()
+
+
+def test_cr19_a_session_in_use_is_never_dropped(make_service, clock):
+    sessions, dropped = make_service(lambda _: say("Noted."))._sessions, []
+    with sessions.lock("ses_slow", 1):
+        for _ in range(3):
+            sessions.free_idle(clock.now(), 10, dropped.append)
+            clock.advance(60)
+    assert dropped == []
+    sessions.free_idle(clock.now(), 10, dropped.append)  # idle time starts only now
+    clock.advance(10)
+    sessions.free_idle(clock.now(), 10, dropped.append)
+    assert dropped == ["ses_slow"]

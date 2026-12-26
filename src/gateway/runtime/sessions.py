@@ -1,8 +1,9 @@
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from gateway.contracts.http import Principal
@@ -23,13 +24,20 @@ class Session:
     tier: Tier  # a session that has needed the frontier model stays on it
 
 
+@dataclass
+class _Lock:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    users: int = 0  # holding it or waiting for it
+    idle_since: datetime | None = None  # set by the first sweep that finds it unused
+
+
 class Sessions:
     def __init__(self, db: Database, ids: IdGenerator, release_id: str, input_token_cap: int) -> None:
         self._db = db
         self._ids = ids
         self._release_id = release_id
         self._cap = input_token_cap
-        self._locks: dict[str, threading.Lock] = {}
+        self._locks: dict[str, _Lock] = {}
         self._guard = threading.Lock()
 
     def create(self, principal: Principal) -> str:
@@ -99,10 +107,31 @@ class Sessions:
     @contextmanager
     def lock(self, session_id: str, timeout_s: float) -> Iterator[None]:
         with self._guard:
-            lock = self._locks.setdefault(session_id, threading.Lock())
-        if not lock.acquire(timeout=timeout_s):
-            raise GatewayError("session_busy", 409)
+            entry = self._locks.setdefault(session_id, _Lock())
+            entry.users += 1
         try:
-            yield
+            if not entry.lock.acquire(timeout=timeout_s):
+                raise GatewayError("session_busy", 409)
+            try:
+                yield
+            finally:
+                entry.lock.release()
         finally:
-            lock.release()
+            with self._guard:
+                entry.users -= 1
+                entry.idle_since = None
+
+    def free_idle(self, now: datetime, idle_s: float, forget: Callable[[str], None]) -> None:
+        """Drop the locks of sessions unused for `idle_s`, and call `forget` for each.
+
+        `forget` runs before anyone can lock the session again, so it cannot erase what a new message adds.
+        """
+        with self._guard:
+            for session_id, entry in list(self._locks.items()):
+                if entry.users:
+                    continue
+                if entry.idle_since is None:
+                    entry.idle_since = now
+                elif (now - entry.idle_since).total_seconds() >= idle_s:
+                    del self._locks[session_id]
+                    forget(session_id)
