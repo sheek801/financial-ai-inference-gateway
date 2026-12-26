@@ -3,7 +3,7 @@
 import operator
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
@@ -12,9 +12,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import RunnableConfig
 
-from gateway.contracts.audit import Action, GuardrailStage, GuardrailVerdict
+from gateway.cache.admission import why_not_shareable
+from gateway.cache.question import QuestionReader
+from gateway.cache.turn import TurnCache
+from gateway.contracts.audit import Action, GuardrailStage, GuardrailVerdict, RouteDecision
 from gateway.contracts.http import Citation, Principal, TurnStatus
-from gateway.contracts.llm import Message, TextBlock
+from gateway.contracts.llm import Message, TextBlock, Tier
 from gateway.errors import GatewayError
 from gateway.governance.audit import TurnTrace
 from gateway.guardrails.output import CITATION, Evidence, OutputGuard, correction
@@ -22,7 +25,8 @@ from gateway.guardrails.pii import redact
 from gateway.guardrails.turn import TurnGuard
 from gateway.retrieval.corpus import Chunk
 from gateway.retrieval.hybrid import HybridIndex
-from gateway.runtime.agent import LoopContext, Outcome, run_loop, user_message
+from gateway.routing.router import Router, Signals
+from gateway.runtime.agent import LoopContext, Outcome, ask_once, run_loop, user_message
 from gateway.runtime.sanitize import ReplySanitizer
 from gateway.runtime.sessions import Session
 from gateway.tools.executor import TurnTools
@@ -48,11 +52,28 @@ class TurnContext:
     trace: TurnTrace
     customer_context: str
     sanitizer: ReplySanitizer
+    router: Router
+    routed: bool  # False keeps the turn on the tier it was given
+    session_tier: Tier
+    turn_number: int
+    message_had_pii: bool
+    cache: TurnCache
+    corpus: Mapping[str, Chunk]
     on_retrieval: Callable[[Sequence[str]], None] | None = None
-    status: TurnStatus = TurnStatus.ERROR
+    status: TurnStatus = TurnStatus.ERROR  # until something decides the turn
     reply: str = ""
     citations: tuple[Citation, ...] = ()
     chunks: list[Chunk] = field(default_factory=list)
+    margin: float | None = None
+    first_route: RouteDecision | None = None
+
+    @property
+    def route(self) -> RouteDecision | None:
+        """The routing decision, including any escalation since."""
+        if self.first_route is None:
+            return None
+        reasons = (*self.first_route.reason_codes, *self.loop.escalated_for)
+        return self.first_route.model_copy(update={"final_tier": self.loop.tier, "reason_codes": reasons})
 
 
 class Note(TypedDict):
@@ -83,6 +104,7 @@ class SessionState(TypedDict, total=False):
     evidence: Annotated[list[dict[str, Any]], operator.add]  # what replies may rely on, one entry per turn
     notes: list[Note]  # exchanges since the last turn that the model did not take part in
     message: str
+    introduced: bool  # the model has been given the customer's context
 
 
 def _guarded(name: str, node: Any) -> Any:
@@ -118,13 +140,111 @@ def _screen(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     return _from_notes(state)  # the message itself is never kept
 
 
-def _retrieve(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
-    found = clean_chunks(ctx.index.search(state["message"], ctx.principal.role))
-    ctx.chunks = [c for c in found if not ctx.guard.withholds(c.full_text, "document")]
+def _use_chunks(ctx: TurnContext, found: Sequence[Chunk]) -> None:
+    ctx.chunks = [c for c in clean_chunks(found) if not ctx.guard.withholds(c.full_text, "document")]
     ctx.trace.retrieved_doc_ids = tuple(dict.fromkeys(c.doc_id for c in ctx.chunks))
     if ctx.on_retrieval:
         ctx.on_retrieval([c.chunk_id for c in ctx.chunks])
+
+
+def _why_not_cacheable(message: str, ctx: TurnContext, reader: QuestionReader) -> str | None:
+    if ctx.turn_number > 1:
+        return "later_turn"
+    if ctx.message_had_pii:
+        return "pii"
+    if ctx.guard.message_score > 0:
+        return "screening"
+    if ctx.router.floors(message):
+        return "risk"
+    return reader.why_personal(message)
+
+
+def _cached(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
+    reader, message = ctx.cache.reader, state["message"]
+    if reader is None:
+        return {}
+    if reason := _why_not_cacheable(message, ctx, reader):
+        ctx.cache.skip(reason)
+        return {}
+    answer = ctx.cache.lookup(message)
+    if answer is None:
+        return {}
+    sources = [ctx.corpus[i] for i in answer.chunk_ids if i in ctx.corpus]
+    _use_chunks(ctx, [c for c in sources if c.audience == "public"])
+    shown = _documents(ctx)
+    if len(ctx.chunks) < len(answer.chunk_ids) or _problems(ctx, shown, answer.reply, last_try=True):
+        ctx.cache.reject("failed_checks")
+        return {}
+    return _finish_public(state, ctx, shown, answer.reply)
+
+
+def _documents(ctx: TurnContext) -> Evidence:
+    return Evidence(documents={c.chunk_id: (c.title, c.text) for c in ctx.chunks})
+
+
+def _finish_public(state: SessionState, ctx: TurnContext, shown: Evidence, reply: str) -> dict[str, Any]:
+    """The customer's context is left out here, so the first later turn that runs the agent supplies it."""
+    _answer(ctx, reply, shown)
+    asked = user_message(state["message"], ctx.chunks, None)
+    said = Message(role="assistant", content=(TextBlock(text=ctx.reply),))
+    shown.customer.append(state["message"])
+    before = _from_notes(state)
+    return {
+        "history": [*before["history"], *(m.model_dump(mode="json") for m in (asked, said))],
+        "evidence": [*before["evidence"], shown.to_json()],
+    }
+
+
+def _retrieve(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
+    found, ctx.margin = ctx.index.search_with_margin(state["message"], ctx.principal.role)
+    _use_chunks(ctx, found)
     return {}
+
+
+def _route(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
+    if ctx.routed:
+        signals = Signals(
+            message=state["message"],
+            turn_number=ctx.turn_number,
+            session_tier=ctx.session_tier,
+            doubtful=ctx.guard.restricted,
+            retrieval_margin=ctx.margin,
+        )
+        ctx.first_route = ctx.router.route(signals)
+        ctx.loop.tier = ctx.first_route.final_tier
+    return {}
+
+
+def _public(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
+    """Answer a general question without telling the model who is asking, so that others may reuse the answer.
+
+    If that does not produce a sound answer, the turn carries on as usual with the customer's context.
+    """
+    reader = ctx.cache.reader
+    if reader is None or not ctx.cache.eligible or not ctx.chunks:
+        return {}
+    ctx.loop.purpose = "public_answer"
+    reply = ask_once(user_message(state["message"], ctx.chunks, None), ctx.loop)
+    ctx.loop.purpose = "agent_step"
+    if reply is None:
+        ctx.cache.reject("no_public_answer")
+        return {}
+    shown = _documents(ctx)
+    if _problems(ctx, shown, reply, last_try=False):
+        ctx.loop.escalate(["escalate.failed_check"])
+        ctx.cache.reject("failed_checks")
+        return {}
+    cited = [c.chunk_id for c in find_citations(reply, shown)]
+    if not cited:
+        ctx.cache.reject("no_citation")
+        return {}
+    if ctx.guard.known or any(c.audience != "public" for c in ctx.chunks):
+        ctx.cache.reject("restricted_source")
+    elif reason := why_not_shareable(state["message"], reply, shown.documents, ctx.output_guard, reader):
+        ctx.cache.reject(reason)
+    else:
+        ctx.cache.offer(reply, cited)
+    return _finish_public(state, ctx, shown, reply)
 
 
 def find_citations(reply: str, evidence: Evidence) -> tuple[Citation, ...]:
@@ -164,6 +284,7 @@ def _draft(shown: list[Message], evidence: Evidence, ctx: TurnContext) -> tuple[
         return outcome, list(added)
     codes = ctx.trace.verdicts[-1].reason_codes
     kept = [*added[:-1], Message(role="user", content=(TextBlock(text=correction(codes)),))]
+    ctx.loop.escalate(["escalate.failed_check"])
     ctx.loop.purpose = "regeneration"
     outcome, more = run_loop([*shown, *kept], ctx.loop)
     if outcome == "answered" and _problems(ctx, evidence, more[-1].text, last_try=True):
@@ -176,22 +297,35 @@ def _with_pending_action(reply: str, summary: str) -> str:
     return f"{reply}\n\nThis needs your confirmation before anything is created: {summary}"
 
 
+def _answer(ctx: TurnContext, reply: str, evidence: Evidence) -> None:
+    ctx.status, ctx.reply = TurnStatus.ANSWERED, reply
+    ctx.citations = find_citations(reply, evidence)
+    if ctx.tools.staged:
+        ctx.status = TurnStatus.AWAITING_CONFIRMATION
+        ctx.reply = _with_pending_action(reply, ctx.tools.staged.action.summary)
+    leaked = sorted(ctx.sanitizer.found)
+    ctx.trace.verdicts.append(
+        GuardrailVerdict(
+            guardrail="pii",
+            stage=GuardrailStage.OUTPUT,
+            action=Action.REDACT if leaked else Action.ALLOW,
+            reason_codes=tuple(k.value for k in leaked),
+            latency_ms=0.0,
+        )
+    )
+
+
 def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     before = _from_notes(state)
     history = [Message.model_validate(m) for m in (*state.get("history", []), *before["history"])]
-    first = not state.get("history")
+    first = not state.get("introduced")
     asked = user_message(state["message"], ctx.chunks, ctx.customer_context if first else None)
-    new = Evidence(
-        documents={c.chunk_id: (c.title, c.text) for c in ctx.chunks},
-        bank=[ctx.customer_context] if first else [],
-        customer=[state["message"]],
-    )
+    new = _documents(ctx)
+    new.bank += [ctx.customer_context] if first else []
+    new.customer.append(state["message"])
     evidence = Evidence.from_json((*state.get("evidence", []), *before["evidence"]))
     evidence.add(new)
-    try:
-        outcome, added = _draft([*history, asked], evidence, ctx)
-    finally:
-        ctx.trace.llm_calls.extend(ctx.loop.calls)
+    outcome, added = _draft([*history, asked], evidence, ctx)
 
     if outcome == "refused":
         ctx.status, ctx.reply = TurnStatus.PROVIDER_REFUSAL, REFUSAL_REPLY
@@ -201,32 +335,21 @@ def _turn(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
         # Tool exchanges go too: they may describe a proposed action that no longer exists.
         added = [Message(role="assistant", content=(TextBlock(text=FALLBACK_REPLY),))]
     else:
-        ctx.reply = added[-1].text
-        ctx.citations = find_citations(ctx.reply, evidence)
-        ctx.status = TurnStatus.ANSWERED
+        _answer(ctx, added[-1].text, evidence)
         new.bank += ctx.tools.facts
-        if ctx.tools.staged:
-            ctx.status = TurnStatus.AWAITING_CONFIRMATION
-            ctx.reply = _with_pending_action(ctx.reply, ctx.tools.staged.action.summary)
-            added[-1] = Message(role="assistant", content=(TextBlock(text=ctx.reply),))
-        leaked = sorted(ctx.sanitizer.found)
-        ctx.trace.verdicts.append(
-            GuardrailVerdict(
-                guardrail="pii",
-                stage=GuardrailStage.OUTPUT,
-                action=Action.REDACT if leaked else Action.ALLOW,
-                reason_codes=tuple(k.value for k in leaked),
-                latency_ms=0.0,
-            )
-        )
+        added[-1] = Message(role="assistant", content=(TextBlock(text=ctx.reply),))
     return {
+        "introduced": True,
         "history": [*before["history"], *(m.model_dump(mode="json") for m in (asked, *added))],
         "evidence": [*before["evidence"], new.to_json()],
     }
 
 
-def _unless_blocked(_: SessionState, runtime: Runtime[TurnContext]) -> str:
-    return END if runtime.context.status is TurnStatus.BLOCKED else "retrieve"
+def _unless_done(next_node: str) -> Any:
+    def choose(_: SessionState, runtime: Runtime[TurnContext]) -> str:
+        return next_node if runtime.context.status is TurnStatus.ERROR else END
+
+    return choose
 
 
 class SessionGraph:
@@ -241,10 +364,16 @@ class SessionGraph:
         graph = StateGraph(SessionState, context_schema=TurnContext)
         graph.add_node("screen", _guarded("screen", _screen))
         graph.add_node("retrieve", _guarded("retrieve", _retrieve))
+        graph.add_node("cached", _guarded("cache", _cached))
+        graph.add_node("route", _guarded("route", _route))
+        graph.add_node("public", _guarded("public_answer", _public))
         graph.add_node("turn", _guarded("turn", _turn))
         graph.add_edge(START, "screen")
-        graph.add_conditional_edges("screen", _unless_blocked, ["retrieve", END])
-        graph.add_edge("retrieve", "turn")
+        graph.add_conditional_edges("screen", _unless_done("cached"), ["cached", END])
+        graph.add_conditional_edges("cached", _unless_done("retrieve"), ["retrieve", END])
+        graph.add_edge("retrieve", "route")
+        graph.add_edge("route", "public")
+        graph.add_conditional_edges("public", _unless_done("turn"), ["turn", END])
         graph.add_edge("turn", END)
         self._saver = SqliteSaver(self._conn)
         self._graph = graph.compile(checkpointer=self._saver)

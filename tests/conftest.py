@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from gateway.contracts.llm import LLMRequest, LLMResponse
+from gateway.contracts.llm import LLMRequest, LLMResponse, Tier
 from gateway.determinism import IdGenerator, ManualClock
 from gateway.providers.scripted import ScriptedProvider
 from gateway.retrieval.embedder import HashEmbedder, ModelMissing
@@ -46,14 +46,20 @@ def clock() -> ManualClock:
 def make_service(
     tmp_path: Path, core: Core, bank: Bank, clock: ManualClock
 ) -> Iterator[Callable[..., ChatService]]:
-    """Calling it twice in one test simulates a restart: same files, new process state."""
+    """Calling it twice in one test simulates a restart: same files, new process state.
+
+    Routing and the cache are off unless a test asks for them, because both change which model calls are made.
+    """
     made: list[ChatService] = []
 
     def make(respond: Respond, **overrides) -> ChatService:
         for earlier in made:
             earlier.close()
-        options = {"core": core, "bank": bank, "clock": clock, "ids": IdGenerator()} | overrides
-        service = ChatService(Settings(data_dir=tmp_path), ScriptedProvider(respond), **options)
+        options = {"core": core, "bank": bank, "clock": clock, "ids": IdGenerator()}
+        options |= {"tier": Tier.FRONTIER, "use_cache": False} | overrides
+        provider = ScriptedProvider(respond)
+        service = ChatService(Settings(data_dir=tmp_path), provider, **options)
+        service.scripted = provider
         made.append(service)
         return service
 

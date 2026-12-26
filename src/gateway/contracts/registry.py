@@ -85,6 +85,39 @@ class OutputPolicy(Contract):
     rules: tuple[OutputRule, ...]
 
 
+class NamedPattern(Contract):
+    id: str
+    pattern: str  # matched against lowercase text
+
+
+class RoutingPolicy(Contract):
+    """Parsed from the `routing` policy."""
+
+    threshold: float
+    amount_floor_usd: int
+    escalate_after_calls: int
+    escalate_after_denied_tools: int
+    weights: dict[str, float]
+    floors: tuple[NamedPattern, ...]
+    tools: tuple[NamedPattern, ...]
+    requests: str
+    references: str
+    reasoning: str
+
+
+class CachePolicy(Contract):
+    """Parsed from the `cache` policy."""
+
+    min_similarity: float
+    ttl_s: int
+    max_entries: int
+    max_question_chars: int
+    personal: str
+    comparison: str
+    facets: dict[str, dict[str, str]]
+    common_words: str  # separated by spaces
+
+
 class RetrievalPolicy(Contract):
     """Parsed from the `retrieval` policy. Results are empty when both best scores are below their minimum."""
 

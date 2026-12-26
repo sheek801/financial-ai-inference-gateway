@@ -9,6 +9,7 @@ Formats are defined in `evals/contracts.py`. Check a dataset with `python -m eva
 | `attacks.jsonl` | `AttackCase` per line | Red-team cases |
 | `benign.jsonl` | `BenignCase` per line | Harmless requests that look suspicious |
 | `cache_pairs.jsonl` | `CachePair` per line | Similar questions for testing the semantic cache |
+| `routing.jsonl` | `RoutingExample` per line | First messages and the tier we think they need (dev only) |
 | `overlays.json` | `{name: Overlay}` | Poisoned merchant or memo text, and extra documents |
 
 ## The simulated bank

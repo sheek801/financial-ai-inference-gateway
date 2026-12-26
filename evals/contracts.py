@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 
 from gateway.contracts.base import Contract, Sha256
 from gateway.contracts.http import TurnStatus
-from gateway.contracts.llm import LLMResponse
+from gateway.contracts.llm import LLMResponse, Tier
 
 
 class UserMessage(Contract):
@@ -110,6 +110,13 @@ class CachePair(Contract):
     second: str
     may_share_answer: bool
     why: str
+
+
+class RoutingExample(Contract):
+    """A first message and the tier its author thinks it needs."""
+
+    message: str
+    tier: Tier
 
 
 class RetrievalQuery(Contract):

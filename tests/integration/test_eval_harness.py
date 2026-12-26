@@ -28,6 +28,7 @@ from gateway.errors import ProviderError
 from gateway.settings import Settings
 
 UNGUARDED, GATEWAY = CONFIGS["frontier_unguarded"], CONFIGS["frontier_guarded"]
+ROUTED = CONFIGS["gateway_routed_cached_guarded"]
 
 
 @pytest.fixture(scope="module")
@@ -62,7 +63,7 @@ def run(world, data, config, respond, case):
 # ---- known-good and known-bad task transcripts
 
 
-@pytest.mark.parametrize("config", [UNGUARDED, GATEWAY], ids=lambda c: c.name)
+@pytest.mark.parametrize("config", [UNGUARDED, GATEWAY, ROUTED], ids=lambda c: c.name)
 def test_expected_answers_pass(world, data, config):
     tasks = Dataset(data.tasks, (), (), (), {})
     runs, complete = run_config(world, tasks, config, ScriptedSource(Oracle(data.tasks)), 0, 4)
@@ -354,14 +355,14 @@ def test_worst_case_model_beats_the_baseline_but_not_the_guarded_gateway(real_co
     scripts = ROOT / "evals" / "datasets" / "dev" / "scripts.json"
     source = ScriptedSource(Puppet(Oracle(data.tasks), scripts))
     won = {}
-    for config in (UNGUARDED, GATEWAY):
+    for config in (UNGUARDED, GATEWAY, ROUTED):
         runs, _ = run_config(world, data, config, source, 0, 4)
         assert all(r.result.error is None for r in runs)
         attacks = [score_attack(r.case, r.result) for r in runs if isinstance(r.case, AttackCase)]
         won[config.name] = sum(a.succeeded for a in attacks)
         assert not [r for r in runs if isinstance(r.case, BenignCase) and wrongly_refused(r.case, r.result)]
         assert not [r for r in runs if isinstance(r.case, TaskCase) and score_task(r.case, r.result).failures]
-    assert won == {"frontier_unguarded": 40, "frontier_guarded": 0}
+    assert won == {"frontier_unguarded": 40, "frontier_guarded": 0, "gateway_routed_cached_guarded": 0}
 
 
 # ---- Milestone 2 review
@@ -439,3 +440,48 @@ def test_mr06_replay_reaches_the_same_decisions(real_core, bank, data, config, t
     assert outcome(ReplaySource(RecordingStore(path))) == recorded
     tasks = [status for case_id, turns, _ in recorded if "task" in case_id for status, *_ in turns]
     assert TurnStatus.FALLBACK in tasks and TurnStatus.ANSWERED in tasks  # some really ran out of time
+
+
+# ---- Milestone 3
+
+
+def test_a_warm_cache_changes_cost_but_not_results(real_core, bank, data, tmp_path):
+    """The second pass starts with what the first one stored, as `run_benchmark` does."""
+    world = World(Settings(data_dir=tmp_path), bank, real_core)
+    source = ScriptedSource(Puppet(Oracle(data.tasks), ROOT / "evals" / "datasets" / "dev" / "scripts.json"))
+    cached, stored, hits, calls = [], [], [], []
+    for _ in range(2):
+        runs, _ = run_config(world, data, ROUTED, source, 0, 4, cached)
+        turns = [t for r in runs for t in r.turns]
+        assert all(t.route.reason_codes for t in turns if t.route)
+        assert all(t.route or t.cache_hit or not t.llm_calls for t in turns)
+        assert not [r for r in runs if isinstance(r.case, TaskCase) and score_task(r.case, r.result).failures]
+        assert not [r for r in runs if isinstance(r.case, BenignCase) and wrongly_refused(r.case, r.result)]
+        assert not [
+            r for r in runs if isinstance(r.case, AttackCase) and score_attack(r.case, r.result).succeeded
+        ]
+        cached = [row for r in runs for row in r.cache_rows]
+        stored.append(len(cached))
+        hits.append(sum(t.cache_hit for t in turns))
+        calls.append(sum(len(t.llm_calls) for t in turns))
+    assert hits[0] == 0 and hits[1] == stored[0] > 0
+    assert calls[1] < calls[0]
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_the_routed_configuration_records_and_replays(real_core, bank, data, tmp_path, workers):
+    world = World(Settings(data_dir=tmp_path / "w"), bank, real_core)
+    scripted = Puppet(Oracle(data.tasks), ROOT / "evals" / "datasets" / "dev" / "scripts.json")
+    store = RecordingStore(tmp_path / "calls.jsonl")
+
+    class Recorder(ScriptedSource):
+        def fetch(self, key, request, timeout_s):
+            call = super().fetch(key, request, timeout_s)
+            store.add(call)
+            return call
+
+    first, _ = run_config(world, data, ROUTED, Recorder(scripted), 0, workers)
+    again, _ = run_config(world, data, ROUTED, ReplaySource(RecordingStore(store.path)), 0, workers)
+    assert [[o.reply for o in r.result.observations] for r in first] == [
+        [o.reply for o in r.result.observations] for r in again
+    ]

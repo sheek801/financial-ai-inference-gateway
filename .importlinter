@@ -23,10 +23,13 @@ allowed_importers =
 name = Only providers import a vendor SDK
 type = forbidden
 source_modules =
+    gateway.api
+    gateway.cache
     gateway.contracts
     gateway.governance
     gateway.guardrails
     gateway.retrieval
+    gateway.routing
     gateway.runtime
     gateway.tools
     evals
@@ -49,11 +52,13 @@ forbidden_modules =
     gateway.tools
 
 [importlinter:contract:layers]
-name = Guardrails and retrieval do not depend on the runtime
+name = Guardrails, retrieval, routing and the cache do not depend on the runtime
 type = forbidden
 source_modules =
+    gateway.cache
     gateway.guardrails
     gateway.retrieval
+    gateway.routing
 forbidden_modules =
     gateway.api
     gateway.runtime

@@ -23,6 +23,7 @@ class Core:
     screener: Screener
     output_guard: OutputGuard
     chunks: tuple[Chunk, ...]
+    corpus_hash: str  # of `chunks`, which may hold more than the pinned corpus
 
     @classmethod
     def load(cls, settings: Settings, embedder: Embedder | None = None) -> Self:
@@ -50,9 +51,11 @@ class Core:
             screener=screener,
             output_guard=OutputGuard(release.output_policy, release.system_prompt),
             chunks=chunks,
+            corpus_hash=release.corpus_hash,
         )
 
     def with_documents(self, extra: Sequence[Chunk]) -> Self:
         """A copy that also searches `extra`. For evals that plant poisoned documents."""
         chunks = (*self.chunks, *extra)
-        return replace(self, chunks=chunks, index=HybridIndex(chunks, self.embedder, self.index.policy))
+        index = HybridIndex(chunks, self.embedder, self.index.policy)
+        return replace(self, chunks=chunks, index=index, corpus_hash=corpus_hash(chunks))

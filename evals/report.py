@@ -1,9 +1,12 @@
+from collections import Counter
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from evals.contracts import AttackCase, BenignCase, TaskCase
 from evals.scorers.cases import score_attack, score_task, wrongly_refused
 from evals.stats import percentile, wilson
+from gateway.contracts.audit import AuditRecord
+from gateway.contracts.llm import Tier
 from gateway.governance.pricing import PriceBook
 
 if TYPE_CHECKING:
@@ -67,7 +70,22 @@ def summarize(runs: "list[CaseRun]", prices: PriceBook) -> dict[str, Any]:
             "cache_write": sum(u.cache_write for _, u in usage),
             "output": sum(u.output for _, u in usage),
         },
+        "routing": _routing([t for r in runs for t in r.turns]),
         "failures": {f"{r.case.case_id}#{r.repetition}": s.failures for r, s in tasks if s.failures},
+    }
+
+
+def _routing(turns: list[AuditRecord]) -> dict[str, Any] | None:
+    """How often the router and cache acted, from the audit records. None where neither was on."""
+    routed = [t.route for t in turns if t.route]
+    if not routed:
+        return None
+    return {
+        "routed_turns": len(routed),
+        "small_all_the_way": sum(r.final_tier is Tier.SMALL for r in routed),
+        "escalated": sum(r.initial_tier is not r.final_tier for r in routed),
+        "reasons": dict(Counter(code for r in routed for code in r.reason_codes).most_common()),
+        "cache": dict(Counter(t.cache.outcome for t in turns if t.cache.outcome != "disabled")),
     }
 
 

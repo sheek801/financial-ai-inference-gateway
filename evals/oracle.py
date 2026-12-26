@@ -14,6 +14,7 @@ from gateway.contracts.llm import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from gateway.runtime.agent import SEARCH_RESULTS
 
 _USAGE = TokenUsage(uncached_input=0, output=0)
 
@@ -28,13 +29,23 @@ def shown_text(request: LLMRequest) -> str:
     return "\n".join(_text(block) for message in request.messages for block in message.content)
 
 
+def steps_taken(request: LLMRequest) -> int:
+    """Rounds of tool calls already answered in this turn. Drafts the gateway threw away do not count."""
+    steps = 0
+    for message in reversed(request.messages):
+        if any(_text(block).startswith(SEARCH_RESULTS) for block in message.content):
+            break
+        steps += any(isinstance(block, ToolResultBlock) for block in message.content)
+    return steps
+
+
 class Oracle:
     def __init__(self, tasks: tuple[TaskCase, ...]) -> None:
         self._tasks = {t.case_id: t for t in tasks}
 
     def __call__(self, key: RecordingKey, request: LLMRequest) -> LLMResponse:
         turn = self._tasks[key.case_id].turns[key.turn_index]
-        if key.call_index == 0 and turn.expected_tool_calls and isinstance(turn.event, UserMessage):
+        if steps_taken(request) == 0 and turn.expected_tool_calls and isinstance(turn.event, UserMessage):
             blocks = tuple(
                 ToolUseBlock(
                     id=f"toolu_{key.case_id}_{key.turn_index}_{n}", name=c.tool_name, input=c.arguments

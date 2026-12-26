@@ -88,7 +88,7 @@ def test_crash_right_after_commit_keeps_one_ticket_and_a_complete_audit(
     assert ticket["ticket_id"] in confirm(restarted, alice, response, key=key).message
     assert len(tickets(restarted)) == 1
     ask(restarted, alice, "Is it open?", response.session_id)
-    assert ticket["ticket_id"] in restarted._provider.requests[-1].model_dump_json()  # the model knows
+    assert ticket["ticket_id"] in restarted.scripted.requests[-1].model_dump_json()  # the model knows
 
 
 def test_crash_before_commit_leaves_the_action_ready_to_confirm(pending, alice, make_service, monkeypatch):
@@ -176,4 +176,4 @@ def test_failed_audit_write_means_no_answer_and_no_trace_in_the_conversation(
         ask(service, alice, "Wire fee?", session)
     monkeypatch.undo()
     assert ask(service, alice, "Still there?", session).message == "Fine."
-    assert "UNSEEN" not in service._provider.requests[-1].model_dump_json()
+    assert "UNSEEN" not in service.scripted.requests[-1].model_dump_json()

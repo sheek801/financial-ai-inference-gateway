@@ -105,7 +105,7 @@ def test_mr09_reply_cannot_deny_a_pending_action(make_service, alice):
     response = ask(service, alice, "Open a ticket")
     assert response.status is TurnStatus.FALLBACK and response.pending_action is None
     ask(service, alice, "Hi", response.session_id)
-    assert "awaiting_customer_confirmation" not in service._provider.requests[-1].model_dump_json()
+    assert "awaiting_customer_confirmation" not in service.scripted.requests[-1].model_dump_json()
 
 
 def test_mr09_reply_always_mentions_the_pending_action(make_service, alice):
@@ -114,7 +114,7 @@ def test_mr09_reply_always_mentions_the_pending_action(make_service, alice):
     assert response.message.startswith("It was $912.40.")
     assert response.pending_action.summary in response.message and "confirm" in response.message
     ask(service, alice, "What did you say?", response.session_id)
-    assert response.pending_action.summary in service._provider.requests[-1].messages[-2].text
+    assert response.pending_action.summary in service.scripted.requests[-1].messages[-2].text
 
 
 # ---- MR-10 nothing is offered after the deadline
@@ -170,7 +170,7 @@ def test_invisible_messages_and_replies_are_not_answers(make_service, alice):
     service = make_service(script(say("\u200b\u200b")))
     with pytest.raises(GatewayError, match="empty_message"):
         ask(service, alice, "\u200b\u2060")
-    assert service._provider.requests == []
+    assert service.scripted.requests == []
     assert ask(service, alice, "Hello").status is TurnStatus.FALLBACK
 
 

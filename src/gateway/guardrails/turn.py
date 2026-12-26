@@ -16,12 +16,14 @@ class TurnGuard:
         self._fingerprint = fingerprint
         self.known = set(known)
         self.restricted = False
+        self.message_score = 0.0
         self.verdicts: list[GuardrailVerdict] = []
 
     def admit_message(self, text: str) -> bool:
         """False if the message must not reach the model. A doubtful one may, but cannot cause a write."""
         started = time.perf_counter()
         screening = self._screener.screen(text, "user")
+        self.message_score = screening.score
         action = Action.ALLOW
         if self._screener.blocks(screening):
             action = Action.BLOCK

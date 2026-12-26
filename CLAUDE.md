@@ -3,7 +3,7 @@
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
 
-**Status:** Milestones 1 and 2 are built. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
+**Status:** Milestones 1 to 3 are built. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
 
 ## Stack
 
@@ -28,6 +28,7 @@ lint-imports                    # enforces the architecture boundaries below
 python -m evals.dataset evals/datasets/dev    # validate a dataset
 python -m evals.run_benchmark --mode scripted # check the harness; not a benchmark
 python -m evals.retrieval                     # compare BM25, embeddings and hybrid on dev
+python -m evals.calibrate                     # router and cache key against labeled dev examples
 python -m evals.run_benchmark --mode replay   # recompute metrics from recorded responses
 python -m evals.run_benchmark --mode live --max-usd 25
 ```
@@ -52,7 +53,9 @@ These hold regardless of what the model outputs. `lint-imports` checks the impor
    action, writing the ticket and writing its audit row happen in one transaction.
 6. **Raw PII stays in the in-memory vault.** It never reaches a provider, checkpoint, cache, log, error or audit row.
    Only the harness's unguarded baselines are exempt, and only because all data is synthetic.
-7. **`gateway` never imports `evals`.** The eval scorers must not reuse the gateway's own guardrail checks.
+7. **Shared answers never see a customer.** A cacheable answer is written without customer context, and a cache hit needs an
+   equal question signature, never similarity alone.
+8. **`gateway` never imports `evals`.** The eval scorers must not reuse the gateway's own guardrail checks.
 
 ## Conventions
 

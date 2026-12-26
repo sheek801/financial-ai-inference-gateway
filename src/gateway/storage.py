@@ -6,13 +6,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 # Raise this whenever a table or the saved conversation format changes.
-_VERSION = 3
+_VERSION = 4
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, release_id TEXT NOT NULL,
   permissions_hash TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active', turn_count INTEGER NOT NULL DEFAULT 0,
   last_input_tokens INTEGER NOT NULL DEFAULT 0, placeholder_counters TEXT NOT NULL DEFAULT '{}',
-  checkpoint_id TEXT, notes TEXT NOT NULL DEFAULT '[]', withheld TEXT NOT NULL DEFAULT '[]');
+  checkpoint_id TEXT, notes TEXT NOT NULL DEFAULT '[]', withheld TEXT NOT NULL DEFAULT '[]',
+  tier TEXT NOT NULL DEFAULT 'small');
 CREATE TABLE IF NOT EXISTS idempotency (
   principal_id TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
   trace_id TEXT NOT NULL, permissions_hash TEXT NOT NULL, release_id TEXT NOT NULL, response TEXT,
@@ -28,6 +29,10 @@ CREATE TABLE IF NOT EXISTS tickets (
 CREATE TABLE IF NOT EXISTS audit (
   trace_id TEXT PRIMARY KEY, session_id TEXT, principal_id TEXT NOT NULL, recorded_at TEXT NOT NULL,
   record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cache_entries (
+  namespace TEXT NOT NULL, signature TEXT NOT NULL, created_at TEXT NOT NULL, vector BLOB NOT NULL,
+  reply TEXT NOT NULL, chunk_ids TEXT NOT NULL, source_trace_id TEXT NOT NULL,
+  PRIMARY KEY (namespace, signature));
 """
 
 

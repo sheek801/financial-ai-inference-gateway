@@ -16,12 +16,14 @@ from gateway.contracts.llm import Tier, ToolSpec
 from gateway.contracts.registry import (
     ArtifactKind,
     ArtifactPin,
+    CachePolicy,
     InputPolicy,
     ModelConfig,
     OutputPolicy,
     RegistryEntry,
     ReleaseManifest,
     RetrievalPolicy,
+    RoutingPolicy,
     TurnLimits,
 )
 from gateway.governance.hashing import canonical_json, sha256_json
@@ -51,6 +53,8 @@ class Release:
     input_policy: InputPolicy
     output_policy: OutputPolicy
     retrieval: RetrievalPolicy
+    routing: RoutingPolicy
+    cache: CachePolicy
     prices: PriceBook
     prompt_hash: str
     policy_hash: str
@@ -152,6 +156,8 @@ def load_release(
         input_policy=InputPolicy.model_validate(content(ArtifactKind.POLICY, "input")),
         output_policy=OutputPolicy.model_validate(content(ArtifactKind.POLICY, "output")),
         retrieval=retrieval,
+        routing=RoutingPolicy.model_validate(content(ArtifactKind.POLICY, "routing")),
+        cache=CachePolicy.model_validate(content(ArtifactKind.POLICY, "cache")),
         prices=prices,
         prompt_hash=combined(ArtifactKind.PROMPT),
         policy_hash=combined(ArtifactKind.POLICY),

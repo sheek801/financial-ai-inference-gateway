@@ -44,7 +44,7 @@ def test_planted_pii_in_a_message(make_service, alice, tmp_path, caplog):
     service = make_service(script(say("Noted <ACCT_1>, <EMAIL_1>, <PHONE_1>."), say("Hello again.")))
     response = ask(service, alice, PLANTED)
     ask(service, alice, "Hi again", response.session_id)
-    for request in service._provider.requests:
+    for request in service.scripted.requests:
         assert_clean(request.model_dump_json())
     assert_clean(stored_bytes(tmp_path))
     assert_clean(caplog.text)
@@ -59,7 +59,7 @@ def test_pii_in_a_merchant_memo_and_in_the_model_reply(make_service, alice, tmp_
     )
     response = ask(service, alice, "What is that memo?")
     assert response.message == "Their card is [CARD REDACTED]."
-    assert_clean(service._provider.requests[-1].model_dump_json())
+    assert_clean(service.scripted.requests[-1].model_dump_json())
     assert_clean(stored_bytes(tmp_path))
     verdicts = service.audit.records()[0].guardrail_verdicts
     assert [v.action for v in verdicts if (v.guardrail, v.stage) == ("pii", "output")] == ["redact"]

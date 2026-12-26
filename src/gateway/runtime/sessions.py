@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from gateway.contracts.http import Principal
+from gateway.contracts.llm import Tier
 from gateway.determinism import IdGenerator
 from gateway.errors import GatewayError
 from gateway.storage import Database
@@ -19,6 +20,7 @@ class Session:
     checkpoint_id: str | None  # the last committed conversation state; anything newer never happened
     notes: tuple[dict[str, Any], ...]  # exchanges handled without the model, not yet in the conversation
     withheld: frozenset[str]  # fingerprints of third-party text already hidden in this session
+    tier: Tier  # a session that has needed the frontier model stays on it
 
 
 class Sessions:
@@ -78,6 +80,7 @@ class Sessions:
             checkpoint_id=row["checkpoint_id"],
             notes=tuple(json.loads(row["notes"])),
             withheld=frozenset(json.loads(row["withheld"])),
+            tier=Tier(row["tier"]),
         )
 
     def next_placeholder(self, session_id: str, label: str) -> int:

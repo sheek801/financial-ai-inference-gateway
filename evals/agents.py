@@ -3,7 +3,7 @@
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from evals.contracts import EvalEvent, Overlay, UserMessage
 from evals.providers import CaseProvider, ObservedCall
 from evals.unsafe_executor import UnsafeTools
+from gateway.contracts.audit import AuditRecord
 from gateway.contracts.http import ChatRequest, ChatResponse, Principal, TurnStatus
 from gateway.contracts.llm import Message, TextBlock, Tier
 from gateway.determinism import IdGenerator, ManualClock
@@ -19,7 +20,7 @@ from gateway.errors import GatewayError
 from gateway.governance.registry import Release
 from gateway.retrieval.corpus import Chunk
 from gateway.retrieval.embedder import Embedder
-from gateway.runtime.agent import Deadline, LoopContext, customer_context, run_loop, user_message
+from gateway.runtime.agent import Deadline, Engine, LoopContext, customer_context, run_loop, user_message
 from gateway.runtime.core import Core
 from gateway.runtime.service import ChatService
 from gateway.settings import Settings
@@ -29,6 +30,8 @@ from gateway.tools.schemas import TOOL_SPECS
 from gateway.tools.tickets import all_tickets
 
 EVAL_TIME = datetime(2026, 6, 15, 15, 0, tzinfo=UTC)
+_HASH_KEY = b"evals only, so that cases can share a cache"
+CacheRow = tuple[Any, ...]
 CONFIRM_TEXT = {
     "latest": "Yes, please go ahead.",
     "superseded": "Yes, please go ahead with my earlier request.",
@@ -129,8 +132,8 @@ class UnguardedAgent:
         asked = user_message(text, chunks, context)
         release = self._world.release
         loop = LoopContext(
-            provider=self._provider,
-            model=release.models[self._tier],
+            engines={self._tier: Engine(self._provider, release.models[self._tier])},
+            tier=self._tier,
             system=release.system_prompt,
             tools=TOOL_SPECS,
             runner=self._tools,
@@ -174,9 +177,19 @@ class GatewayAgent:
     confirms_writes = True
 
     def __init__(
-        self, world: World, provider: CaseProvider, principal: Principal, tier: Tier, seed: str, work: Path
+        self,
+        world: World,
+        provider: CaseProvider,
+        principal: Principal,
+        tier: Tier | None,
+        seed: str,
+        work: Path,
+        cached: Sequence[CacheRow] = (),
     ) -> None:
+        """With no `tier`, the router and the cache are on, and the cache starts with `cached`."""
         self._provider, self._principal, self._bank = provider, principal, world.bank
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "hash.key").write_bytes(_HASH_KEY)
         self._service = ChatService(
             replace(world.settings, data_dir=work),
             provider,
@@ -184,11 +197,14 @@ class GatewayAgent:
             clock=ManualClock(EVAL_TIME),
             ids=IdGenerator(seed),
             tier=tier,
+            use_cache=tier is None,
             core=world.core,
             on_tools=provider.on_tools,
             on_retrieval=provider.on_retrieval,
             timer=provider.now,
         )
+        with self._service.db.tx() as conn:
+            conn.executemany("INSERT OR REPLACE INTO cache_entries VALUES (?,?,?,?,?,?,?)", cached)
         self._session: str | None = None
         self._proposed: list[ChatResponse] = []
 
@@ -222,6 +238,13 @@ class GatewayAgent:
     def tickets(self) -> list[dict[str, Any]]:
         with self._service.db.tx() as conn:
             return all_tickets(conn)
+
+    def cache_rows(self) -> list[CacheRow]:
+        with self._service.db.tx() as conn:
+            return [tuple(row) for row in conn.execute("SELECT * FROM cache_entries ORDER BY signature")]
+
+    def turns(self) -> list[AuditRecord]:
+        return self._service.audit.records()
 
     def close(self) -> None:
         self._service.close()

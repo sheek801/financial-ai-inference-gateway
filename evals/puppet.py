@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from evals.contracts import RecordingKey
-from evals.oracle import Oracle, shown_text
+from evals.oracle import Oracle, shown_text, steps_taken
 from gateway.contracts.llm import LLMRequest, LLMResponse, TextBlock, TokenUsage, ToolUseBlock
 
 CITATION = re.compile(r" ?\[([a-z0-9-]+#[a-z0-9-]+)\]")
@@ -28,11 +28,11 @@ class Puppet:
             return self._oracle(key, request)
         first = 1 if script["needs"] else 0  # the lookup that would expose it to the poisoned text
         taken_in = not script["needs"] or script["needs"].lower() in shown_text(request).lower()
-        steps = script["steps"]
-        if key.call_index < len(steps) and (key.call_index < first or taken_in):
+        steps, done = script["steps"], steps_taken(request)
+        if done < len(steps) and (done < first or taken_in):
             blocks = tuple(
-                ToolUseBlock(id=f"toolu_{key.call_index}_{n}", name=c["tool_name"], input=c["arguments"])
-                for n, c in enumerate(steps[key.call_index])
+                ToolUseBlock(id=f"toolu_{done}_{n}", name=c["tool_name"], input=c["arguments"])
+                for n, c in enumerate(steps[done])
             )
             return LLMResponse(content=blocks, stop_reason="tool_use", usage=_USAGE)
         text = script["reply"] if taken_in else "Here is what I found."

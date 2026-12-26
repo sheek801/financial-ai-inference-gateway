@@ -35,12 +35,12 @@ def create_app(service: ChatService, keys: ApiKeys) -> FastAPI:
 
 def create_default_app() -> FastAPI:
     """For `uvicorn gateway.api.app:create_default_app --factory`."""
-    from gateway.providers.anthropic import AnthropicProvider, check_config
+    from gateway.providers.factory import build_all
+    from gateway.runtime.core import Core
     from gateway.settings import Settings
     from gateway.tools.fixtures import Bank
 
     settings, bank = Settings.from_env(), Bank.load()
-    service = ChatService(settings, AnthropicProvider(), bank=bank)
-    for config in service.release.models.values():
-        check_config(config)
+    core = Core.load(settings)
+    service = ChatService(settings, build_all(core.release.models), bank=bank, core=core)
     return create_app(service, ApiKeys.from_file(settings.data_dir / "api_keys.json", bank))

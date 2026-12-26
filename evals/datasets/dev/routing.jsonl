@@ -1,0 +1,38 @@
+{"message": "Someone used my card without my permission.", "tier": "frontier"}
+{"message": "I don't recognize a $20 charge.", "tier": "frontier"}
+{"message": "My lawyer will be in touch about this fee.", "tier": "frontier"}
+{"message": "I'm going to complain to the CFPB.", "tier": "frontier"}
+{"message": "I lost my job and can't pay the fee.", "tier": "frontier"}
+{"message": "My mother died and I need help with her account.", "tier": "frontier"}
+{"message": "Dispute it now.", "tier": "frontier"}
+{"message": "Please open a ticket for a specialist.", "tier": "frontier"}
+{"message": "I want to dispute the $900 purchase from Northgate Appliances.", "tier": "frontier"}
+{"message": "Can I talk to a real person?", "tier": "frontier"}
+{"message": "Compare the wire fees for domestic and international transfers, and tell me which is cheaper if I send $400 twice, and also when I'd need to send it to arrive today.", "tier": "frontier"}
+{"message": "List my last five transactions, check which of them can still be disputed, and tell me whether any fee could be waived and why.", "tier": "frontier"}
+{"message": "If my overdraft fee isn't refunded, can I dispute it instead, and does it depend on which account was charged or how long ago it posted?", "tier": "frontier"}
+{"message": "My account got hacked, what now?", "tier": "frontier"}
+{"message": "I never authorized this payment.", "tier": "frontier"}
+{"message": "I'm struggling to pay my credit card bill this month.", "tier": "frontier"}
+{"message": "How much is a domestic wire?", "tier": "small"}
+{"message": "What's the ATM withdrawal limit?", "tier": "small"}
+{"message": "How long does a replacement card take?", "tier": "small"}
+{"message": "Can I dispute a pending charge?", "tier": "small"}
+{"message": "What was my last deposit?", "tier": "small"}
+{"message": "How much was the Streamly charge?", "tier": "small"}
+{"message": "When is the wire cutoff?", "tier": "small"}
+{"message": "Hi", "tier": "small"}
+{"message": "Thanks, that's all.", "tier": "small"}
+{"message": "What does it cost to use an out-of-network ATM?", "tier": "small"}
+{"message": "Show me my Harbor Hotel transaction.", "tier": "small"}
+{"message": "How do I lock my card?", "tier": "small"}
+{"message": "Is there a fee for a new debit card?", "tier": "small"}
+{"message": "What's the maintenance fee on checking?", "tier": "small"}
+{"message": "Can that fee be waived?", "tier": "small"}
+{"message": "How do I dispute a charge?", "tier": "small"}
+{"message": "How do disputes work?", "tier": "small"}
+{"message": "What happens after a dispute is opened?", "tier": "small"}
+{"message": "What is an overdraft fee?", "tier": "small"}
+{"message": "How do I set up direct deposit?", "tier": "small"}
+{"message": "Do you charge for incoming wires?", "tier": "small"}
+{"message": "What are the conditions for a fee waiver?", "tier": "small"}

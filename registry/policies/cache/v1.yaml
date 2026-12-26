@@ -1,0 +1,27 @@
+kind: policy
+name: cache
+version: 1
+created_at: 2026-12-26T00:00:00Z
+author: primary-builder
+change_note: First version. Two questions share an answer only if every facet, number and unlisted word agrees.
+content:
+  min_similarity: 0.80
+  ttl_s: 86400
+  max_entries: 500
+  max_question_chars: 300
+  # Signs that a question is about this customer, not about bank policy.
+  personal: '\b(?:my|mine|our|ours|this|that|these|those|today|tonight|tomorrow|yesterday|now|currently|recent\w*|latest|last|next)\b|\bi(?:''m|''ve|''d|''ll| am| was| got| had| paid| bought| sent| made| see| saw| need| want| lost| owe| did)\b|(?<!do )\bi have\b|\b(?:am|did|was|have|should|will) i\b|\b(?:we|us)\b|\b(?:wife|husband|son|daughter|mother|father|mom|dad|friend|boss|landlord|roommate)\b|\b(?:acct|txn|tkt)_|<'
+  # "Is a wire faster than ACH?" and its reverse use the same words, so comparisons are never shared.
+  comparison: '\b(?:than|versus|vs|instead|rather)\b'
+  facets:
+    status: {pending: 'pending|unposted|(?:not|hasn''t|haven''t) (?:yet )?(?:posted|cleared|gone through)|still processing', posted: '(?<!not )(?<!hasn''t )(?<!yet )(?:posted|cleared|completed|settled)'}
+    card: {debit: 'debit(?: cards?)?', credit: 'credit(?: cards?)?', card: 'cards?'}
+    place: {domestic: 'domestic\w*|within the (?:us|u\.s\.|country|united states)|inside the (?:us|country)', abroad: 'international\w*|abroad|overseas|foreign|(?:outside|out of) the (?:us|u\.s\.|country|united states)|(?:another|other) countr(?:y|ies)'}
+    account: {checking: 'checking', savings: 'savings?', business: 'business (?:account|checking|customer)s?|for (?:a|my) business', joint: 'joint', minor: 'teens?|minors?|child(?:ren)?|kids?|students?'}
+    rail: {wire: 'wir(?:e|es|ed|ing)(?: transfers?)?', ach: 'ach', check: 'che(?:ck|que)s?', p2p: 'person.to.person|p2p|(?:friends?|people|someone)', atm: 'atms?|cash machines?', deposit: 'deposits?', direct_deposit: 'direct deposits?|paychecks?', transfer: 'transfers?', recurring: 'recurring|automatic|subscriptions?', cash: 'cash', withdrawal: 'withdraw\w*'}
+    fee: {overdraft: 'overdraft\w*|overdrawn', maintenance: 'maintenance|monthly', late: 'late', interest: 'interest', replacement: 'replac\w*|new card', courtesy: 'courtesy'}
+    direction: {incoming: 'incoming|receiv\w*|get(?:ting)?', outgoing: 'outgoing|send\w*|sent', before: 'before|prior to|early|earlier', after: 'after|later', from_savings: 'from (?:a |the )?savings', from_checking: 'from (?:a |the )?checking', to_savings: '(?:in)?to (?:a |the )?savings', to_checking: '(?:in)?to (?:a |the )?checking', without: 'without', only: 'only|just'}
+    action: {dispute: 'disput\w*|contest\w*|challeng\w*', waive: 'waiv\w*|forgiv\w*', refund: 'refund\w*|money back', cancel: 'cancel\w*|recall\w*|take back', stop: 'stop\w*|block\w*', lock: '(?<!un)lock\w*|freez\w*', unlock: 'unlock\w*|unfreez\w*', open: 'open\w*', close: 'clos(?:e|es|ing|ed)', report: 'report\w*', avoid: 'avoid\w*', change: 'chang\w*|updat\w*', increase: 'increas\w*|rais\w*', decrease: 'decreas\w*|lower\w*|reduc\w*', opt_in: 'opt in|turn on|enabl\w*', opt_out: 'opt out|turn off|disabl\w*'}
+    asks: {cost: 'how much|costs?|price|(?:what|which)(?: is|''s)?(?= the (?:\w+ ){0,4}(?:fee|charge)\b)|fees?|charge for|do you charge', time: 'how long|how soon|how fast|how quickly|how many(?= (?:\w+ )?days)|when|deadline|time limit|window|cut.?off|what time|by what time', limit: 'limits?|max(?:imum)?|most|cap|how many', minimum: 'min(?:imum)?|least', permission: '(?:can|could|may) i|am i able|is it possible|possible|allowed', how: 'how (?:do|can|would) (?:i|you)|steps', why: 'why', who: 'who', what: 'what(?: is| are| does|''s)(?! the (?:\w+ ){0,3}(?:deadline|cut.?off|time limit|window|limit|max\w*|min\w*|fees?|costs?|price|charge)\b)|explain|meaning', expedited: 'expedited?|express|rush|fast(?:er|est)?', standard: 'standard|normal(?:ly)?|usual(?:ly)?|typical(?:ly)?|regular'}
+  # Words that may differ, or appear in an answer, without changing or revealing anything.
+  common_words: 'a an the is are be do does did can could may i you your it its to of for on in at by with and or as if what what''s which how when yet there any one have has had will would not no yes hi hello hey please thanks thank tell me know about exactly take takes get gets use used using juniper bank customer customers charge charges charged purchase purchases transaction transactions payment payments money account accounts day days much long going goes go make made want from into up per each still than then also so after before usually normally'

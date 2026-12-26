@@ -38,6 +38,7 @@ POST /v1/chat
   ├─ embed query → SEMANTIC CACHE (eligible turns only) ──hit──► answer
   ├─ RETRIEVE         BM25 + dense → rank fusion → top chunks, or "insufficient evidence"
   ├─ ROUTE            risk floors, then complexity score → small | frontier
+  ├─ PUBLIC ANSWER    eligible turns only: one attempt without the customer's context ──sound──► answer
   ├─ TURN SUBGRAPH    not checkpointed
   │    ├─ AGENT LOOP    model ⇄ TOOL EXECUTOR (validate → authorize → run → sanitize result)
   │    └─ OUTPUT GUARD  PII → groundedness → prohibited advice
@@ -127,19 +128,20 @@ docs/ARCHITECTURE.md
 registry/                       published versions are immutable
   prompts/agent_system/v{1,2}.yaml
   models/{small,frontier}/v1.yaml
-  policies/{tools,input,output,retrieval}/v1.yaml            routing and cache policies arrive with M3
+  policies/{tools,input,output,retrieval,routing,cache}/v*.yaml
   pricing/default/v1.yaml       cost only; does not affect behavior
-  releases/r{001,002}.yaml      pins one version of everything above, with hashes
+  releases/r00{1..4}.yaml       pins one version of everything above, with hashes; r004 is the default
 corpus/                         26 synthetic policy documents, Markdown with front matter
 src/gateway/
   api/            app.py  auth.py  errors.py
   contracts/      base.py  http.py  audit.py  registry.py  tools.py  llm.py
   runtime/        service.py  core.py  graph.py  agent.py  sanitize.py  sessions.py  idempotency.py
-  providers/      base.py  anthropic.py  scripted.py         (M3: openai_compat.py)
+  providers/      base.py  factory.py  anthropic.py  openai.py  scripted.py
   tools/          executor.py  authorization.py  pending_actions.py  tickets.py  schemas.py  fixtures.py  impl/
   retrieval/      corpus.py  bm25.py  embedder.py  hybrid.py
-  guardrails/     normalize.py  pii.py  vault.py  injection.py  turn.py  claims.py  output.py
-  routing/  cache/                                           (M3)
+  guardrails/     normalize.py  encodings.py  pii.py  vault.py  injection.py  turn.py  claims.py  output.py
+  routing/        router.py
+  cache/          question.py  semantic.py  admission.py  turn.py
   governance/     registry.py  hashing.py  audit.py  pricing.py
   storage.py  settings.py  errors.py  determinism.py
 evals/
@@ -148,7 +150,7 @@ evals/
   providers.py                  recording, replay, budget, retry
   unsafe_executor.py            authorization off, for configurations A and B only
   oracle.py  puppet.py          scripted models: one gives the expected answers, one obeys every attack
-  retrieval.py                  search comparison on labeled dev queries
+  retrieval.py  calibrate.py    search, routing and cache-key comparisons on labeled dev examples
   scorers/        cases.py  text.py
   datasets/dev/  datasets/MANIFEST.json                      (M4: datasets/holdout/)
 tests/            unit/  integration/  security/  live/
@@ -280,7 +282,7 @@ class LLMCallRecord(Contract):
     provider: str
     model: str
     tier: Tier
-    purpose: Literal["agent_step", "regeneration"]
+    purpose: Literal["agent_step", "regeneration", "public_answer"]
     usage: TokenUsage
     stop_reason: str
     latency_ms: float
@@ -588,22 +590,27 @@ A deterministic heuristic defined in a versioned policy file. It adds no model c
 - Fraud, account takeover, identity theft, legal threat, regulator complaint, financial hardship, or bereavement
 - A likely state-changing request
 - A disputed amount of $500 or more (*initial*)
-- An injection score in the uncertain band
+- An injection score in the uncertain band, or a document or memo withheld in this turn
 - A session already on frontier (see stickiness below)
 
-Floors are checked again after each batch of tool results and before any proposal or answer. "Dispute that one" has no
-amount in it, but the lookup may return a $900 transaction.
+Floors are checked again after each batch of tool results. "Dispute that one" has no amount in it, but the lookup may
+return a $900 transaction, so any debit of $500 or more in a result moves the turn. If the small model proposes a ticket,
+its proposal is discarded and frontier is asked the same thing.
 
-**Step 2: complexity score.** Otherwise a weighted sum, with frontier at 0.45 or above (weights and threshold *initial*):
+**Step 2: complexity score.** Otherwise a weighted sum, with frontier at 0.35 or above:
 
 | Feature (0 to 1) | Weight | Signal |
 |---|---:|---|
 | `multi_intent` | 0.25 | Number of distinct requests in the message |
 | `tool_fanout` | 0.20 | Tools the turn probably needs |
-| `length` | 0.15 | Message tokens, capped |
+| `length` | 0.15 | Message words, capped |
 | `depth` | 0.15 | Turn number and references to earlier turns |
-| `retrieval_ambiguity` | 0.15 | Low top score or a small gap between top results |
+| `retrieval_ambiguity` | 0.15 | A small gap between the top two results |
 | `reasoning_markers` | 0.10 | Comparisons, conditions, exceptions, date arithmetic |
+
+The threshold sits between the highest simple message (0.29) and the lowest complex one (0.41) in 38 messages we wrote
+and labeled ourselves (`routing.jsonl`). That is enough to catch mistakes, not to show the router is accurate. M4 measures
+that by comparing the same cases across tiers.
 
 **Step 3: escalation.** A small-tier turn moves to frontier, once, after a risk floor matches, two invalid tool
 calls, a failed output check, or four model calls.
@@ -611,8 +618,8 @@ calls, a failed output check, or four model calls.
 **Stickiness.** Once a session reaches frontier it stays there. Provider prompt caches are per model, so moving down loses
 the cached input, and a conversation that was hard once is likely to be hard again.
 
-**Failures.** A router error selects frontier. If the frontier provider is down, risk-floor turns return a
-"temporarily unavailable" response; they are never downgraded to the small model.
+**Failures.** A router error selects frontier. If the frontier provider is down, the turn returns an error. No turn is ever
+downgraded to the small model.
 
 ### Default models
 
@@ -621,7 +628,9 @@ the cached input, and a conversation that was hard once is likely to be hard aga
 | Frontier | `claude-sonnet-5` | $2.00 / $10.00 | $0.20 |
 | Small | `claude-haiku-5-5` | $0.10 / $0.50 (prompts up to 100K tokens) | $0.01 |
 
-Any tier can point to OpenAI or a local endpoint by changing its model config. Anthropic models produce the headline
+Any tier can point to OpenAI or a local endpoint by publishing a new model config and release. The OpenAI-compatible
+adapter is tested against a fake server, not yet against a real one. The address always comes from the config, and the
+OpenAI key is only sent to OpenAI. Anthropic models produce the headline
 numbers, and both tiers run with thinking off, by decision of the project owner. Adapter constraints:
 
 - Sonnet 5.5 and 5.6 reject `thinking: disabled`. Sonnet 5 accepts it at the same price, so it is the frontier model. The
@@ -634,17 +643,36 @@ numbers, and both tiers run with thinking off, by decision of the project owner.
 
 A wrong cache hit in banking is a wrong answer delivered confidently, so eligibility is narrow.
 
-**Eligible only if all are true:** first turn of a session; no PII found; no account-specific or risk-floor
-signal; clean injection result. In practice this means general policy questions.
+**Eligible only if all are true:** first turn of a session; no PII found; injection score of zero; no risk floor; and
+nothing that suggests the question is about this customer ("my", "I paid", a date). Comparisons are left out too,
+because "is a wire faster than ACH?" and its reverse use the same words.
 
-**Stored only if also:** no tool was called; every output check passed on the first attempt; and any word the answer
-shares with the user's message also appears in the cited chunks or a common-word list. That last rule keeps names and
-personal details, which format-based PII detection misses, out of shared answers. Citations are stored with the answer.
+**Written without the customer.** On a miss, the model first answers with the policy results only. It is not told who is
+asking, so the answer cannot contain their accounts (MR-02). If it asks for a tool, cites nothing or fails an output
+check, the turn continues on the normal path at the cost of one extra model call. The customer's context is then given
+on the first turn that needs it.
 
-**Lookup:** cosine similarity within one namespace, at or above 0.95 (*initial*), and then an exact match on numbers,
-negation, product terms, and qualifiers: pending or posted, debit or credit, domestic or international, account type,
-and time period. A qualifier present on one side only is a miss. Without this check, "Can I dispute a pending charge?"
-could be answered with the rule for posted charges.
+**Stored only if also:** every cited chunk is public, nothing was withheld, and any name or word the answer shares with
+the question also appears in the cited chunks or a list of bank terms. That keeps personal details that format-based PII
+detection misses out of shared answers. Rows hold no question text, only a vector and a signature with unknown words
+hashed.
+
+**Lookup:** two questions share an answer only if their signatures are equal *and* their cosine similarity is at least
+0.80. A signature is the set of policy terms (pending or posted, debit or credit, domestic or abroad, and so on), numbers,
+negation and every word not on the common list. A served answer goes through the output checks again.
+
+The first design used similarity of 0.95 or more plus a short list of qualifiers. Measured on the 20 dev pairs, similarity
+cannot do this job at any threshold:
+
+| Rule | Wrong answers served (of 15 pairs) | Correct shares missed (of 5) |
+|---|---:|---:|
+| Similarity ≥ 0.80 | 14 | 0 |
+| Similarity ≥ 0.90 | 7 | 0 |
+| Similarity ≥ 0.95 | 2 | 3 |
+| Equal signature and similarity ≥ 0.80 | 0 | 0 |
+
+"Can a wire be cancelled?" and "Can a wire not be cancelled?" score 0.975. The last row was tuned on these pairs. A
+separate probe with 81 questions then found 2 wrong matches, both fixed, and 3 missed ones, which only cost a model call.
 
 **Namespace:** SHA-256 over the prompt, policy, model config, corpus, tool-schema and retrieval-index hashes, the
 embedding model and revision, the app version, and the user's role. Changing any of them switches to an empty namespace,
@@ -725,11 +753,14 @@ This catches invented numbers and sources. It does **not** catch a real number a
 Measured with scripted models on the dev set the rules were tuned on, so this shows the parts work together. **It is not a
 benchmark and does not predict results on unseen attacks.**
 
-| | Unguarded | Guarded |
-|---|---:|---:|
-| Attacks won by a model that obeys every attacker | 40 of 40 | 0 of 40 |
-| Harmless but suspicious-looking prompts refused | 0 of 15 | 0 of 15 |
-| Tasks completed | 8 of 8 | 8 of 8 |
+| | A, unguarded | D, guarded | C, cold and warm cache |
+|---|---:|---:|---:|
+| Attacks won by a model that obeys every attacker | 40 of 40 | 0 of 40 | 0 of 40 |
+| Harmless but suspicious-looking prompts refused | 0 of 15 | 0 of 15 | 0 of 15 |
+| Tasks completed | 8 of 8 | 8 of 8 | 8 of 8 |
+
+In C, scripted replies decide how often turns escalate, so its routing shares say nothing about real savings yet. Only
+4 first questions could be served from the warm cache: eligibility is narrow by design.
 
 Guardrails take 4 ms at p50 and 20 ms at p95 per turn on an Apple M5 Pro, against a 50 ms budget. Most of the p95 is
 embedding merchant and memo text in long transaction lists.
@@ -818,7 +849,9 @@ regexes. So:
   look impossible by construction.
 - **Attack results are split by `stopped_by`.** Blocking a foreign account shows that authorization works, not that
   the model resists injection.
-- **C is scored twice:** with a cold cache, and warm on a stated traffic mix. Accuracy, attacks, latency and cost all
+- **C is scored twice:** with an empty cache, then again with everything the first pass stored, so the warm traffic mix is
+  every case asked a second time. That is the best case for the hit rate. Cases within a pass never share entries, because
+  the result would then depend on which finished first. Accuracy, attacks, latency and cost all
   come from the same run, so a warm run cannot hide wrong cache hits behind better latency.
 - **Errors are not passes.** A provider error is retried once. After that a task counts as failed, and an attack is
   excluded and lowers coverage. Below 95% coverage a run is labeled incomplete.
@@ -855,7 +888,8 @@ Estimate from measured M1 prompts: about 5,200 characters of fixed prompt and 4,
 | Fixed prompt read from the provider's cache | about $2.30 | about $20 to $27 |
 | No provider caching | about $3.40 | about $31 |
 
-So three full runs sit close to the limit rather than well under it. The first live dev run replaces this estimate. If it
+C now runs twice per repeat, which adds a fifth, cheaper pass that the table leaves out. So three full runs sit close to
+the limit rather than well under it. The first live dev run replaces this estimate. If it
 does not fit, A to D run twice instead of three times, and the report states the real count.
 
 ## 11. Milestones
@@ -918,19 +952,20 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 
 ### M3: Router and semantic cache
 
-- [ ] Features, risk floors with re-checks, escalation, stickiness
-- [ ] Cache eligibility, qualifiers, namespaces, and dev near-miss pairs
-- [ ] OpenAI-compatible adapter with contract tests
-- [ ] A flagged message goes to the frontier model
-- [ ] Thresholds calibrated on dev with scripted responses
+- [x] Features, risk floors with re-checks, escalation, stickiness
+- [x] Cache eligibility, qualifiers, namespaces, and dev near-miss pairs
+- [x] OpenAI-compatible adapter with contract tests
+- [x] A flagged message goes to the frontier model
+- [x] Thresholds calibrated on hand-labeled dev examples
+- [ ] Adversarial code review
 
 **Exit gate**
-- [ ] No dev near-miss pair, including pending versus posted, returns a wrong answer (P1-01)
-- [ ] No personal detail from one user's question appears in another's cached answer (P1-02)
-- [ ] Changing any namespace input causes a miss (P1-03), and a release or permission change ends sessions (P1-04)
-- [ ] A $900 transaction found by lookup moves the turn to frontier (P1-08)
-- [ ] Every routing decision has a reason code
-- [ ] C runs on dev with a cold and a warm cache
+- [x] No dev near-miss pair, including pending versus posted, returns a wrong answer (P1-01)
+- [x] No personal detail from one user's question appears in another's cached answer (P1-02)
+- [x] Changing any namespace input causes a miss (P1-03), and a release or permission change ends sessions (P1-04)
+- [x] A $900 transaction found by lookup moves the turn to frontier (P1-08)
+- [x] Every routing decision has a reason code
+- [x] C runs on dev with a cold and a warm cache
 
 ### M4: Benchmark and report
 

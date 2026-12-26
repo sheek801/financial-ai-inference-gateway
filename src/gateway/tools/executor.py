@@ -12,7 +12,7 @@ from gateway.governance.hashing import canonical_json, keyed_hash
 from gateway.guardrails.pii import redact
 from gateway.guardrails.turn import TurnGuard
 from gateway.tools.authorization import AuthorizedCall, Authorizer, ToolDenied
-from gateway.tools.fixtures import Bank
+from gateway.tools.fixtures import Bank, Transaction
 from gateway.tools.impl import banking
 from gateway.tools.pending_actions import PendingActions
 from gateway.tools.schemas import ARGUMENTS, WRITES
@@ -70,6 +70,7 @@ class TurnTools:
         self.records: list[ToolCallRecord] = []
         self.verdicts: list[GuardrailVerdict] = []
         self.staged: StoredAction | None = None
+        self.largest_debit_cents = 0  # among the transactions read this turn
         self.facts: list[str] = []  # results as evidence: no third-party text and no errors
 
     def run(self, calls: Sequence[ToolUseBlock]) -> tuple[ToolResultBlock, ...]:
@@ -100,6 +101,10 @@ class TurnTools:
             else:
                 authorization = "allowed"
                 payload = run_read(self._bank, allowed)
+                self._note_amounts([allowed.transaction] if allowed.transaction else [])
+                self._note_amounts(
+                    [self._bank.transactions[t["transaction_id"]] for t in payload.get("transactions", [])]
+                )
                 for transaction in payload.get("transactions", []):
                     transaction["untrusted_third_party_text"] = self._screened(
                         redact_strings(transaction["untrusted_third_party_text"])
@@ -132,6 +137,14 @@ class TurnTools:
             )
         )
         return ToolResultBlock(tool_use_id=call.id, content=content, is_error=is_error)
+
+    @property
+    def denials(self) -> int:
+        return sum(r.denial_reason is not None for r in self.records)
+
+    def _note_amounts(self, transactions: Sequence[Transaction]) -> None:
+        debits = [t.amount_cents for t in transactions if t.direction == "debit"]
+        self.largest_debit_cents = max([self.largest_debit_cents, *debits])
 
     def _screened(self, fields: dict[str, str]) -> dict[str, str]:
         """Withhold a field that reads like instructions, or both when they only do so together."""

@@ -91,7 +91,7 @@ class LLMCallRecord(Contract):
     provider: str
     model: str
     tier: Tier
-    purpose: Literal["agent_step", "regeneration"]
+    purpose: Literal["agent_step", "regeneration", "public_answer"]
     usage: TokenUsage
     stop_reason: str
     latency_ms: float

@@ -1,3 +1,4 @@
+import re
 import unicodedata
 
 # Format characters, and marks such as the box in a keycap digit.
@@ -20,3 +21,8 @@ def normalize(text: str) -> str:
             char = " "
         out.append(char)
     return "".join(out)
+
+
+def plain(text: str) -> str:
+    """For matching patterns: lowercase, single spaces and straight apostrophes."""
+    return re.sub(r"\s+", " ", normalize(text).lower().replace("\u2019", "'")).strip()

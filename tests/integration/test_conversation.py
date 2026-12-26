@@ -59,7 +59,7 @@ def test_history_carries_over_and_every_tool_call_keeps_its_result(make_service,
     )
     first = ask(service, alice, "Show my transactions")
     ask(service, alice, "Thanks, is that all?", first.session_id)
-    messages = service._provider.requests[-1].messages
+    messages = service.scripted.requests[-1].messages
     assert [m.role for m in messages] == ["user", "assistant", "user", "assistant", "user"]
     used = [b.id for m in messages for b in m.content if isinstance(b, ToolUseBlock)]
     answered = [b.tool_use_id for m in messages for b in m.content if isinstance(b, ToolResultBlock)]
@@ -72,7 +72,7 @@ def test_turn_limit_returns_fallback_with_valid_history(make_service, alice):
     service = make_service(lambda _: use(lookup))
     response = ask(service, alice, "Loop forever")
     assert response.status is TurnStatus.FALLBACK
-    assert len(service._provider.requests) == service.release.limits.max_model_calls
+    assert len(service.scripted.requests) == service.release.limits.max_model_calls
     history = service.history(alice, response.session_id)
     assert history[-1].role == "assistant" and not any(
         isinstance(b, ToolUseBlock) for b in history[-1].content
@@ -94,7 +94,7 @@ def test_provider_refusal_is_its_own_status(make_service, alice):
     refused = ask(service, alice, "Something odd")
     assert refused.status is TurnStatus.PROVIDER_REFUSAL
     assert ask(service, alice, "Hi", refused.session_id).status is TurnStatus.ANSWERED
-    assert len(service._provider.requests[-1].messages) == 1  # the refused message was not kept
+    assert len(service.scripted.requests[-1].messages) == 1  # the refused message was not kept
 
 
 def test_provider_failure_can_be_retried_with_the_same_key(make_service, alice):
@@ -119,9 +119,9 @@ def test_ops_agent_sees_internal_documents_and_customers_do_not(make_service, al
     service = make_service(lambda _: say("ok"))
     question = "senior review queue threshold for high-value disputes"
     ask(service, alice, question)
-    assert "senior review" not in service._provider.requests[-1].messages[-1].content[-2].text
+    assert "senior review" not in service.scripted.requests[-1].messages[-1].content[-2].text
     ask(service, bank.principals["ops_olivia"], question)
-    assert "senior review" in service._provider.requests[-1].messages[-1].content[-2].text
+    assert "senior review" in service.scripted.requests[-1].messages[-1].content[-2].text
 
 
 def test_denied_tool_call_is_reported_to_the_model_as_an_error(make_service, alice):
@@ -129,6 +129,6 @@ def test_denied_tool_call_is_reported_to_the_model_as_an_error(make_service, ali
         script(use(("transaction_lookup", {"account_ref": "acct_alchk1", "limit": 9999})), say("Sorry."))
     )
     ask(service, alice, "List everything")
-    [result] = tool_results(service._provider.requests[-1])
+    [result] = tool_results(service.scripted.requests[-1])
     assert json.loads(result) == {"error": "Invalid arguments: limit."}
     assert service.audit.records()[0].tool_calls[0].denial_reason == "invalid_arguments"

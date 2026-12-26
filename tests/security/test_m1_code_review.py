@@ -29,7 +29,7 @@ def tickets(service):
 
 def everywhere(service) -> str:
     """Everything stored or sent, as text."""
-    parts = [r.model_dump_json() for r in service._provider.requests]
+    parts = [r.model_dump_json() for r in service.scripted.requests]
     for path in (service.db.path, service.db.path.with_name("checkpoints.db")):
         conn = sqlite3.connect(path)
         for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
@@ -130,7 +130,7 @@ def test_cr04_pii_in_a_document_goes_nowhere(make_service, alice, monkeypatch):
     service = make_service(script(say("See [doc#intro].")))
     planted = Chunk("doc#intro", "doc", "Contact x@example.com", "SSN 123-45-6789", f"Card {CARD}", "public")
     planted_too = replace(planted, chunk_id=f"doc#{RAW_CARD}")
-    monkeypatch.setattr(service._core.index, "search", lambda *_: [planted, planted_too])
+    monkeypatch.setattr(service._core.index, "search_with_margin", lambda *_: ([planted, planted_too], 0.1))
     response = ask(service, alice, "read it")
     assert response.citations[0].title == "Contact [EMAIL REDACTED]"
     seen = everywhere(service)
@@ -255,7 +255,7 @@ def test_cr08_waiting_request_never_sees_a_failed_reply(make_service, alice, mon
         assert ask(service, alice, "third", session).message == "Final."
         proceed.set()
         assert isinstance(failed.exception(), GatewayError)
-    assert "UNSEEN" not in service._provider.requests[-1].model_dump_json()
+    assert "UNSEEN" not in service.scripted.requests[-1].model_dump_json()
 
 
 # ---- CR-14 authenticated requests that fail early are audited

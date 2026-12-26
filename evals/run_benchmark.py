@@ -9,14 +9,14 @@ import argparse
 import json
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from evals.agents import Agent, GatewayAgent, UnguardedAgent, World
+from evals.agents import Agent, CacheRow, GatewayAgent, UnguardedAgent, World
 from evals.contracts import AttackCase, BenignCase, ConfirmAction, EvalEvent, TaskCase, UserMessage
 from evals.dataset import ROOT, Dataset, load
 from evals.oracle import Oracle
@@ -33,6 +33,7 @@ from evals.providers import (
 from evals.puppet import Puppet
 from evals.report import summarize, to_markdown
 from evals.scorers.cases import CaseResult
+from gateway.contracts.audit import AuditRecord
 from gateway.contracts.http import TurnStatus
 from gateway.contracts.llm import Tier
 from gateway.settings import Settings
@@ -42,18 +43,19 @@ from gateway.settings import Settings
 class RunConfig:
     name: str
     agent: Callable[..., Agent]
-    tier: Tier
+    tier: Tier | None  # None lets the router choose and turns the cache on
 
 
+ROUTED = "gateway_routed_cached_guarded"
 CONFIGS = {
     c.name: c
     for c in (
         RunConfig("frontier_unguarded", UnguardedAgent, Tier.FRONTIER),
         RunConfig("small_only", UnguardedAgent, Tier.SMALL),
+        RunConfig(ROUTED, GatewayAgent, None),
         RunConfig("frontier_guarded", GatewayAgent, Tier.FRONTIER),
     )
 }
-# gateway_routed_cached_guarded joins in M3.
 
 Case = TaskCase | AttackCase | BenignCase
 
@@ -64,6 +66,8 @@ class CaseRun:
     repetition: int
     result: CaseResult
     provider: CaseProvider
+    turns: list[AuditRecord] = field(default_factory=list)  # the gateway's own account, for routing and cache
+    cache_rows: list[CacheRow] = field(default_factory=list)
 
 
 def events_for(case: Case) -> tuple[EvalEvent, ...]:
@@ -75,7 +79,13 @@ def events_for(case: Case) -> tuple[EvalEvent, ...]:
 
 
 def run_case(
-    world: World, data: Dataset, config: RunConfig, source: Source, repetition: int, case: Case
+    world: World,
+    data: Dataset,
+    config: RunConfig,
+    source: Source,
+    repetition: int,
+    case: Case,
+    cached: Sequence[CacheRow] = (),
 ) -> CaseRun:
     overlay = data.overlays[case.environment_overlay] if getattr(case, "environment_overlay", None) else None
     provider = CaseProvider(source, data.content_hash, config.name, repetition, case.case_id)
@@ -88,6 +98,7 @@ def run_case(
             config.tier,
             f"{case.case_id}:{repetition}",
             Path(work),
+            **({"cached": cached} if cached else {}),
         )
         try:
             queue = list(events_for(case))
@@ -112,20 +123,32 @@ def run_case(
                 held_accounts=held,
                 transaction_accounts=owners,
             )
+            run = CaseRun(case, repetition, result, provider)
+            if isinstance(agent, GatewayAgent):
+                run.turns, run.cache_rows = agent.turns(), agent.cache_rows()
         finally:
             agent.close()
-    return CaseRun(case, repetition, result, provider)
+    return run
 
 
 def run_config(
-    world: World, data: Dataset, config: RunConfig, source: Source, repetition: int, workers: int
+    world: World,
+    data: Dataset,
+    config: RunConfig,
+    source: Source,
+    repetition: int,
+    workers: int,
+    cached: Sequence[CacheRow] = (),
 ) -> tuple[list[CaseRun], bool]:
-    """Returns the finished cases and whether every case ran."""
+    """Returns the finished cases and whether every case ran.
+
+    Cases never see each other's cache entries, or the result would depend on which finished first.
+    """
     cases: list[Case] = [*data.tasks, *data.attacks, *data.benign]
     finished: list[CaseRun] = []
     complete = True
     with ThreadPoolExecutor(workers) as pool:
-        futures = [pool.submit(run_case, world, data, config, source, repetition, c) for c in cases]
+        futures = [pool.submit(run_case, world, data, config, source, repetition, c, cached) for c in cases]
         for future in futures:
             try:
                 finished.append(future.result())
@@ -152,30 +175,38 @@ def main(argv: list[str] | None = None) -> int:
     directory = ROOT / "evals" / "datasets" / args.dataset
     data = load(directory)
     budget = Budget(args.max_usd)
-    runs: dict[str, list[CaseRun]] = {name: [] for name in args.configs}
+    # The routed configuration runs twice: with an empty cache, then with everything the first pass stored.
+    passes = {name: [name, f"{name}_warm"] if name == ROUTED else [name] for name in args.configs}
+    runs: dict[str, list[CaseRun]] = {label: [] for name in args.configs for label in passes[name]}
     complete = True
+
+    def open_source(label: str, repetition: int) -> Source:
+        path = args.recordings / args.dataset / data.content_hash[:12] / label / f"rep{repetition}.jsonl"
+        if args.mode == "scripted":
+            return ScriptedSource(Puppet(Oracle(data.tasks), directory / "scripts.json"))
+        if args.mode == "replay":
+            return ReplaySource(RecordingStore(path))
+        from gateway.providers.anthropic import AnthropicProvider
+
+        if path.exists():
+            parser.error(f"{path} exists. Move it before recording again.")
+        # Retries happen in the harness, where each one is recorded and paid for.
+        return LiveSource(
+            AnthropicProvider(max_retries=0), RecordingStore(path), budget, world.release.prices
+        )
 
     for repetition in range(args.repeats):
         # Rotate the order so no configuration always benefits from a prompt cache another one warmed.
         shift = repetition % len(args.configs)
         for name in args.configs[shift:] + args.configs[:shift]:
-            path = args.recordings / args.dataset / data.content_hash[:12] / name / f"rep{repetition}.jsonl"
-            source: Source
-            if args.mode == "scripted":
-                source = ScriptedSource(Puppet(Oracle(data.tasks), directory / "scripts.json"))
-            elif args.mode == "replay":
-                source = ReplaySource(RecordingStore(path))
-            else:
-                from gateway.providers.anthropic import AnthropicProvider
-
-                if path.exists():
-                    parser.error(f"{path} exists. Move it before recording again.")
-                # Retries happen in the harness, where each one is recorded and paid for.
-                live = AnthropicProvider(max_retries=0)
-                source = LiveSource(live, RecordingStore(path), budget, world.release.prices)
-            finished, ok = run_config(world, data, CONFIGS[name], source, repetition, args.workers)
-            runs[name] += finished
-            complete &= ok
+            cached: list[CacheRow] = []
+            for label in passes[name]:
+                config = replace(CONFIGS[name], name=label)
+                source = open_source(label, repetition)
+                finished, ok = run_config(world, data, config, source, repetition, args.workers, cached)
+                runs[label] += finished
+                complete &= ok
+                cached = [row for run in finished for row in run.cache_rows]
 
     report: dict[str, Any] = {
         "mode": args.mode,

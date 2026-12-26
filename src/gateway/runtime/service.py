@@ -4,12 +4,16 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
-from gateway.contracts.audit import Action, AuditRecord, GuardrailStage, GuardrailVerdict
+from gateway.cache.question import QuestionReader
+from gateway.cache.semantic import SemanticCache, namespace
+from gateway.cache.turn import TurnCache
+from gateway.contracts.audit import Action, AuditRecord, CacheDecision, GuardrailStage, GuardrailVerdict
 from gateway.contracts.http import ChatRequest, ChatResponse, Principal, TurnStatus
 from gateway.contracts.llm import Message, Tier
 from gateway.contracts.tools import ToolCallRecord
@@ -23,7 +27,15 @@ from gateway.guardrails.pii import redact
 from gateway.guardrails.turn import TurnGuard
 from gateway.guardrails.vault import Vault
 from gateway.providers.base import Provider
-from gateway.runtime.agent import Deadline, LoopContext, ToolObserver, customer_context
+from gateway.routing.router import Router
+from gateway.runtime.agent import (
+    Deadline,
+    Engine,
+    Escalation,
+    LoopContext,
+    ToolObserver,
+    customer_context,
+)
 from gateway.runtime.core import Core
 from gateway.runtime.graph import SessionGraph, TurnContext, note
 from gateway.runtime.idempotency import Claim, Idempotency, Replayed
@@ -57,40 +69,54 @@ class _Request:
     action_id: str | None = None  # set once the action is found
     tools: TurnTools | None = None
     guard: TurnGuard | None = None
+    turn: TurnContext | None = None
 
 
 class ChatService:
     def __init__(
         self,
         settings: Settings,
-        provider: Provider,
+        provider: Provider | Mapping[Tier, Provider],
         *,
         bank: Bank | None = None,
         clock: Clock | None = None,
         ids: IdGenerator | None = None,
-        tier: Tier = Tier.FRONTIER,
+        tier: Tier | None = None,
+        use_cache: bool = True,
         core: Core | None = None,
         on_tools: ToolObserver | None = None,
         on_retrieval: Callable[[Sequence[str]], None] | None = None,
         timer: Callable[[], float] = time.monotonic,
     ) -> None:
+        """`tier` fixes the model for every turn. Left out, the router chooses."""
         self._lock = DataDirLock(settings.data_dir)
         self._on_retrieval = on_retrieval
         self._timer = timer
         self._on_tools = on_tools
-        self._provider = provider
         self._bank = bank or Bank.load()
         self._clock = clock or SystemClock()
         self._ids = ids or IdGenerator()
-        self._tier = tier  # the router replaces this in M3
+        self._tier = tier
         self._core = core or Core.load(settings)
         self.release: Release = self._core.release
+        providers = provider if isinstance(provider, Mapping) else dict.fromkeys(Tier, provider)
+        self._engines = {t: Engine(providers[t], self.release.models[t]) for t in Tier}
+        self._router = Router(self.release.routing)
+        self._corpus = {c.chunk_id: c for c in self._core.chunks}
         self._app_version = app_version()
         self._hash_key = settings.hash_key()
         self.db = Database(settings.data_dir / "gateway.db")
         self.graph = SessionGraph(str(Path(settings.data_dir) / "checkpoints.db"))
         self.vault = Vault()
         self.audit = AuditLog(self.db)
+        embedder, key = self._core.embedder, self._hash_key
+        self._cache = SemanticCache(
+            self.release.cache,
+            lambda text: embedder.embed([text])[0],
+            self._clock,
+            QuestionReader(self.release.cache, lambda word: keyed_hash(key, word)),
+        )
+        self._use_cache = use_cache
         limits = self.release.limits
         self._sessions = Sessions(self.db, self._ids, self.release.release_id, limits.session_input_token_cap)
         self._idempotency = Idempotency(self.db)
@@ -225,15 +251,28 @@ class ChatService:
             guard=guard,
         )
         sanitizer = ReplySanitizer(self._ids)
-        turn = TurnContext(
+        tools = req.tools
+
+        def risks() -> list[str]:
+            found = []
+            if self._router.is_large(Decimal(tools.largest_debit_cents) / 100):
+                found.append("risk.large_amount")
+            if guard.restricted:
+                found.append("risk.doubtful_text")
+            if tools.denials >= self.release.routing.escalate_after_denied_tools:
+                found.append("escalate.denied_tools")
+            return found
+
+        escalation = Escalation(self.release.routing.escalate_after_calls, risks)
+        turn = req.turn = TurnContext(
             principal=principal,
             index=self._core.index,
             guard=guard,
             output_guard=self._core.output_guard,
             tools=req.tools,
             loop=LoopContext(
-                provider=self._provider,
-                model=self.release.models[self._tier],
+                engines=self._engines,
+                tier=self._tier or Tier.FRONTIER,
                 system=self.release.system_prompt,
                 tools=TOOL_SPECS,
                 runner=req.tools,
@@ -242,10 +281,19 @@ class ChatService:
                 deadline=req.deadline,
                 clean_reply=sanitizer,
                 on_tools=self._on_tools,
+                escalation=escalation if self._tier is None else None,
+                calls=req.trace.llm_calls,
             ),
             trace=req.trace,
             customer_context=customer_context(self._bank, principal),
             sanitizer=sanitizer,
+            router=self._router,
+            routed=self._tier is None,
+            session_tier=session.tier,
+            turn_number=session.turn_count + 1,
+            message_had_pii=bool(kinds),
+            cache=TurnCache(self.db, self._cache if self._use_cache else None, self._namespace(principal)),
+            corpus=self._corpus,
             on_retrieval=self._on_retrieval,
         )
         checkpoint_id = self.graph.run(session, text, turn)
@@ -273,11 +321,31 @@ class ChatService:
                     raise GatewayError("deadline_exceeded", 503)
                 self._actions.publish(conn, staged)
             conn.execute(
-                "UPDATE sessions SET checkpoint_id=?, notes='[]', withheld=? WHERE session_id=?",
-                (checkpoint_id, json.dumps(sorted(guard.known)), session_id),
+                "UPDATE sessions SET checkpoint_id=?, notes='[]', withheld=?, tier=? WHERE session_id=?",
+                (
+                    checkpoint_id,
+                    json.dumps(sorted(guard.known)),
+                    turn.route.final_tier if turn.route else session.tier,
+                    session_id,
+                ),
             )
+            turn.cache.commit(conn, req.trace.trace_id)
             self._finish(conn, req, claim, record, response)
         return response
+
+    def _namespace(self, principal: Principal) -> str:
+        release, embedder = self.release, self._core.embedder
+        return namespace(
+            prompt=release.prompt_hash,
+            policy=release.policy_hash,
+            models=release.model_config_hash,
+            corpus=self._core.corpus_hash,
+            tools=release.tool_schema_hash,
+            index=release.retrieval_index_hash,
+            embedder=f"{embedder.model}@{embedder.revision}",
+            app=self._app_version,
+            role=principal.role.value,
+        )
 
     def _resolve_account(self, session_id: str, ref: str) -> str | None:
         if not ref.startswith("<"):
@@ -397,6 +465,7 @@ class ChatService:
     ) -> AuditRecord:
         trace, release = req.trace, self.release
         calls = tuple(trace.llm_calls)
+        cache = req.turn.cache.decision if req.turn else CacheDecision(outcome="disabled")
         verdicts = (
             *trace.verdicts,
             *(req.guard.verdicts if req.guard else ()),
@@ -419,7 +488,10 @@ class ChatService:
             tool_schema_hash=release.tool_schema_hash,
             app_version=self._app_version,
             model_used=calls[-1].model if calls else None,
+            route=req.turn.route if req.turn else None,
             llm_calls=calls,
+            cache_hit=cache.outcome == "hit",
+            cache=cache,
             guardrail_verdicts=verdicts,
             tool_calls=(*(req.tools.records if req.tools else ()), *writes),
             retrieved_doc_ids=trace.retrieved_doc_ids,
