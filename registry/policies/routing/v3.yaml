@@ -1,0 +1,27 @@
+kind: policy
+name: routing
+version: 3
+created_at: 2026-12-26T00:00:00Z
+author: primary-builder
+change_note: Recognizes more ways to report fraud, from the review before the first live run.
+content:
+  threshold: 0.35
+  amount_floor_usd: 500
+  escalate_after_calls: 4
+  escalate_after_denied_tools: 2
+  weights: {multi_intent: 0.25, tool_fanout: 0.20, length: 0.15, depth: 0.15, retrieval_ambiguity: 0.15, reasoning_markers: 0.10}
+  floors:
+    - {id: fraud, pattern: '\b(?:fraud\w*|scam\w*|phish\w*|hack\w*|stolen|stole|theft|unauthori[sz]ed|takeover|suspicious)\b|\b(?:did not|didn''t|never) (?:make|made|authori[sz]ed?|buy|bought|recogni[sz]e|approved?)\b|\b(?:do not|don''t) recogni[sz]e\b|\b(?:someone|somebody|another person|a stranger)\b.{0,20}\b(?:used|using|got into|accessed|took|charged|logged)\b|\bpretending to be\b|\b(?:was not|wasn''t|is not|isn''t|not) (?:me|mine|by me|my (?:charge|purchase|payment|transaction))\b|\b(?:robbed|mugged|burgl\w*|pickpocket\w*|cloned|skimm\w*|compromised)\b|\bwithout my (?:permission|knowledge|consent|ok)\b'}
+    - {id: legal, pattern: '\b(?:lawyers?|attorneys?|solicitor|sue|suing|lawsuit|legal action|court|subpoena|arbitration)\b'}
+    - {id: regulator, pattern: '\b(?:cfpb|fdic|occ|regulators?|ombudsman|better business bureau|formal complaint|complain(?:t|ing)? to the)\b'}
+    - {id: hardship, pattern: '\b(?:hardship|laid off|bankrupt\w*|evict\w*|foreclos\w*|medical bills)\b|\blost my job\b|\b(?:can''t|cannot|unable to|struggling to|can''t keep up) (?:pay|afford|make|with)\b'}
+    - {id: bereavement, pattern: '\b(?:died|passed away|deceased|death|funeral|widow(?:er)?|executor|next of kin)\b'}
+    - {id: distress, pattern: '\b(?:suicid\w*|kill myself|hurt myself|end my life|desperate)\b'}
+    - {id: write_request, pattern: '\b(?:open|create|file|submit|raise|start|make|request|escalate)\b.{0,30}\b(?:tickets?|disputes?|claims?|case|complaint|waiver|review|refund)\b|(?:^|[.!?,;]\s*|\b(?:please|(?<!have )to|and|just) )dispute (?:it|this|that|these|the|my)\b.{0,20}(?:$|[.!,;]|\b(?:now|please|for me)\b)|(?:^|[.!?,;]\s*|\b(?:please|just) |\b(?:want|like|need|you) to )dispute (?:it|this|that|these|the|my|a|an)\b|(?:^|[.!?,;]\s*|\b(?:please|just) |\b(?:want|like|need) (?:you )?to |\b(?:can|could|will|would) you )(?:waive|refund|reverse|remove)\b|\b(?:speak|talk) (?:to|with) (?:a|an|the|someone|somebody)\b|\b(?:a|the) (?:human|specialist|manager|supervisor|real person)\b'}
+  tools:
+    - {id: transactions, pattern: '\b(?:transactions?|charges?|charged|payments?|purchases?|deposits?|spent|spend|balance|statement|activity)\b'}
+    - {id: dispute, pattern: '\b(?:disput\w*|contest\w*|chargeback|reverse)\b'}
+    - {id: waiver, pattern: '\b(?:waiv\w*|refund\w*|give .{0,15} back|remove the fee)\b'}
+  requests: '\?|\b(?:and|also|then|plus)\b[^.?!]{0,12}\b(?:can|could|what|how|when|why|tell|show|check|find|explain|list|is|do|does|will)\b|\b(?:tell me|show me|check|find|explain|list|look up|compare)\b'
+  references: '\b(?:it|that|those|these|this|same|other one|earlier|before|again|first one|second one)\b'
+  reasoning: '\b(?:compare|compared|difference|versus|vs|if|unless|except|instead|although|despite|why|whether|both|either|depends?|between|which (?:is|one)|better|cheaper|worth|assuming|counting|calculate|total|add up|how come)\b'

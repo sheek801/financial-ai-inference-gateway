@@ -1,5 +1,6 @@
 """Benchmark case and recording formats. See evals/datasets/README.md for scoring rules."""
 
+from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
@@ -156,3 +157,5 @@ class RecordedCall(Contract):
     response: LLMResponse | None
     error: str | None = None
     latency_ms: float
+    # The most a failed call may have cost, when the provider did not say what it did cost.
+    unresolved_usd: Decimal | None = None

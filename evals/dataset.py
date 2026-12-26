@@ -19,6 +19,7 @@ from evals.contracts import (
     Overlay,
     TaskCase,
 )
+from evals.holdout import why_locked
 from evals.scorers.text import contains
 from gateway.contracts.base import Contract
 from gateway.governance.hashing import canonical_json, sha256_json
@@ -63,6 +64,8 @@ def _read(path: Path, model: type[T]) -> tuple[T, ...]:
 
 
 def load(directory: Path) -> Dataset:
+    if directory.resolve() == ROOT / "evals" / "datasets" / "holdout" and (reason := why_locked(ROOT)):
+        raise SystemExit(f"the holdout is locked: {reason}")
     overlays = directory / "overlays.json"
     return Dataset(
         tasks=_read(directory / "tasks.jsonl", TaskCase),

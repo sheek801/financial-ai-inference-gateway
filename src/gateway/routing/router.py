@@ -12,6 +12,11 @@ from gateway.contracts.registry import RoutingPolicy
 from gateway.guardrails.claims import find_claims
 from gateway.guardrails.normalize import plain
 
+_UNIT = r"(?:[$€£]|usd|eur|gbp|dollars?|euros?|pounds?)"
+_SPACED_THOUSANDS = re.compile(
+    rf"(?:{_UNIT} ?\d{{1,3}}(?: \d{{3}})+|\b\d{{1,3}}(?: \d{{3}})+ ?{_UNIT})(?!\d)"
+)
+
 
 @dataclass(frozen=True)
 class Signals:
@@ -40,7 +45,8 @@ class Router:
         text = plain(message)
         found = [f"risk.{name}" for name, pattern in self._floors if pattern.search(text)]
         # Other currencies count at face value: close enough for a floor, without an exchange rate.
-        if any(self.is_large(Decimal(c.value[0])) for c in find_claims(message) if c.kind == "money"):
+        joined = _SPACED_THOUSANDS.sub(lambda m: m[0].replace(" ", ""), text)  # "usd 1 200"
+        if any(self.is_large(Decimal(c.value[0])) for c in find_claims(joined) if c.kind == "money"):
             found.append("risk.large_amount")
         if any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in text):
             found.append("risk.unreadable")  # these patterns only know English

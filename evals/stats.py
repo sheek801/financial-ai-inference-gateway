@@ -35,3 +35,24 @@ def paired_bootstrap(
     rng = random.Random(seed)  # noqa: S311
     means = sorted(sum(rng.choices(differences, k=len(differences))) / len(differences) for _ in range(draws))
     return percentile(means, 0.025), percentile(means, 0.975)
+
+
+def case_bootstrap(
+    cases: Sequence[dict[int, tuple[int, int]]], *, seed: int = 0, draws: int = 2000
+) -> tuple[float, float]:
+    """95% interval for the average per-run rate, resampling whole cases with all their runs and turns.
+
+    Each case maps a run to (successes, observations).
+    """
+    rng = random.Random(seed)  # noqa: S311
+    means = []
+    for _ in range(draws):
+        totals: dict[int, list[int]] = {}
+        for case in rng.choices(cases, k=len(cases)):
+            for run, (good, seen) in case.items():
+                total = totals.setdefault(run, [0, 0])
+                total[0] += good
+                total[1] += seen
+        means.append(sum(good / seen for good, seen in totals.values()) / len(totals))
+    means.sort()
+    return percentile(means, 0.025), percentile(means, 0.975)

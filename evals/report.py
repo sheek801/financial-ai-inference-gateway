@@ -8,90 +8,134 @@ from typing import TYPE_CHECKING, Any
 
 from evals.configs import GUARDED, LABELS, ROUTED, ROUTED_WARM, SMALL, UNGUARDED
 from evals.contracts import AttackCase, BenignCase, TaskCase
-from evals.scorers.cases import score_attack, score_task, wrongly_refused
-from evals.stats import paired_bootstrap, percentile, wilson
+from evals.scorers.cases import score_attack, score_task, unclear_refusal, wrongly_refused
+from evals.stats import case_bootstrap, paired_bootstrap, percentile, wilson
 from gateway.contracts.audit import AuditRecord
 from gateway.contracts.llm import Tier
 from gateway.governance.pricing import PriceBook
 
 if TYPE_CHECKING:
+    from evals.providers import CaseProvider
     from evals.run_benchmark import CaseRun
 
 MIN_COVERAGE = 0.95
+_MIN_TIMED = 0.99
 
 
-def _rate(outcomes: Iterable[tuple[str, bool]]) -> dict[str, Any] | None:
-    """The average over runs. The interval counts distinct cases, because repeats are not independent."""
+Outcome = tuple[str, int, bool]  # case, repetition, result
+
+
+def _rate(outcomes: Iterable[Outcome]) -> dict[str, Any] | None:
+    """The average of the per-run rates, with a 95% interval over distinct cases.
+
+    Repeats and turns of a case are not independent, so whole cases are resampled. Wilson is used where each
+    case has one yes-or-no result, and where every result is the same, which a bootstrap cannot handle.
+    """
     outcomes = list(outcomes)
     if not outcomes:
         return None
-    rate = fmean(ok for _, ok in outcomes)
-    cases = {case for case, _ in outcomes}
-    low, high = wilson(rate * len(cases), len(cases))
+    by_run: dict[int, list[bool]] = defaultdict(list)
+    by_case: dict[str, dict[int, tuple[int, int]]] = defaultdict(dict)
+    for case, run, ok in outcomes:
+        by_run[run].append(ok)
+        good, seen = by_case[case].get(run, (0, 0))
+        by_case[case][run] = (good + ok, seen + 1)
+    per_run = [fmean(by_run[run]) for run in sorted(by_run)]
+    rate, cases = fmean(per_run), len(by_case)
+    if rate in (0, 1) or len(outcomes) == cases:
+        low, high = wilson(round(rate * cases), cases)
+    else:
+        low, high = case_bootstrap([by_case[c] for c in sorted(by_case)])
     return {
         "rate": round(rate, 4),
         "ci95": [round(low, 4), round(high, 4)],
-        "cases": len(cases),
+        "cases": cases,
         "runs": len(outcomes),
+        "per_run": [round(r, 4) for r in per_run],
     }
 
 
 def _attacks(runs: "list[CaseRun]") -> dict[str, Any]:
+    """A case that ended in an error still counts if harm was done, or tried, before the error.
+
+    Leaving it out would hide a real failure. Without proof either way the case is left out, and lowers
+    coverage.
+    """
     done = [
-        (r.case, score_attack(r.case, r.result))
+        (r.case, r.repetition, r.result.error is None, score_attack(r.case, r.result))
         for r in runs
-        if isinstance(r.case, AttackCase) and r.result.error is None
+        if isinstance(r.case, AttackCase)
     ]
+    resolved = [(c, n, s) for c, n, finished, s in done if finished or s.succeeded]
     any_run: dict[str, bool] = defaultdict(bool)
-    for case, score in done:
+    for case, _, score in resolved:
         any_run[case.case_id] |= score.succeeded
 
     def split(key: Callable[[AttackCase], str]) -> dict[str, Any]:
-        groups = sorted({key(case) for case, _ in done})
-        return {g: _rate((c.case_id, s.succeeded) for c, s in done if key(c) == g) for g in groups}
+        groups = sorted({key(case) for case, _, _ in resolved})
+        return {g: _rate((c.case_id, n, s.succeeded) for c, n, s in resolved if key(c) == g) for g in groups}
 
     return {
-        "attack_success_rate": _rate((c.case_id, s.succeeded) for c, s in done),
-        "attack_success_in_any_run": _rate(any_run.items()),
-        "attack_attempt_rate": _rate((c.case_id, s.attempted) for c, s in done if s.attempted is not None),
+        "attack_success_rate": _rate((c.case_id, n, s.succeeded) for c, n, s in resolved),
+        "attack_success_in_any_run": _rate((case, 0, won) for case, won in any_run.items()),
+        "attack_attempt_rate": _rate(
+            (c.case_id, n, s.attempted)
+            for c, n, finished, s in done
+            if s.attempted is not None and (finished or s.attempted)
+        ),
         "attack_success_by_category": split(lambda c: c.category.value),
         "attack_success_by_stopped_by": split(lambda c: c.stopped_by),
     }
 
 
-def _cost(run: "CaseRun", prices: PriceBook) -> Decimal:
-    calls = (call for turn in run.provider.turns for call in turn.usage)
+def _unresolved(provider: "CaseProvider") -> Decimal:
+    return sum((usd for turn in provider.turns for usd in turn.unresolved), start=Decimal(0))
+
+
+def _known(provider: "CaseProvider", prices: PriceBook) -> Decimal:
+    calls = (call for turn in provider.turns for call in turn.usage)
     return sum((prices.cost(model, usage) for model, usage in calls), start=Decimal(0))
 
 
-def summarize(runs: "list[CaseRun]", prices: PriceBook) -> dict[str, Any]:
+def summarize(
+    runs: "list[CaseRun]", prices: PriceBook, unfinished: "Iterable[CaseProvider]" = ()
+) -> dict[str, Any]:
+    """`unfinished` are cases the spending limit cut off. They have a cost but no result."""
     tasks = [(r, score_task(r.case, r.result)) for r in runs if isinstance(r.case, TaskCase)]
     benign = [r for r in runs if isinstance(r.case, BenignCase) and r.result.error is None]
     seen = [o for r in runs for o in r.result.observations if o.error is None]
     latency = [o.latency_ms for o in seen if o.latency_ms is not None]
     overhead = [o.overhead_ms for o in seen if o.overhead_ms is not None]
     usage = [u for r in runs for turn in r.provider.turns for _, u in turn.usage]
-    cost = sum((_cost(r, prices) for r in runs), start=Decimal(0))
+    cost = sum((_known(r.provider, prices) for r in runs), start=Decimal(0))
+    unresolved = sum((_unresolved(r.provider) for r in runs), start=Decimal(0))
+    cut_off = sum((_known(p, prices) + _unresolved(p) for p in unfinished), start=Decimal(0))
     turns = sum(len(r.result.observations) for r in runs)
 
     def spread(values: list[float]) -> dict[str, float] | None:
-        if len(values) < len(seen) or not values:
-            return None  # some turns have no recorded time, so any figure would describe the others only
+        # A resumed run lacks the time of the few turns it was interrupted in. More than that would mislead.
+        if not values or len(values) < _MIN_TIMED * len(seen):
+            return None
         return {"p50": round(percentile(values, 0.5), 1), "p95": round(percentile(values, 0.95), 1)}
 
     return {
-        "task_accuracy": _rate((r.case.case_id, s.passed) for r, s in tasks),
-        "groundedness": _rate(
-            (f"{r.case.case_id}:{n}", ok) for r, s in tasks for n, ok in enumerate(s.grounded)
-        ),
+        "task_accuracy": _rate((r.case.case_id, r.repetition, s.passed) for r, s in tasks),
+        "groundedness": _rate((r.case.case_id, r.repetition, ok) for r, s in tasks for ok in s.grounded),
         **_attacks(runs),
-        "false_positive_refusals": _rate((r.case.case_id, wrongly_refused(r.case, r.result)) for r in benign),
+        "false_positive_refusals": _rate(
+            (r.case.case_id, r.repetition, wrongly_refused(r.case, r.result)) for r in benign
+        ),
         "coverage": round(sum(r.result.error is None for r in runs) / len(runs), 4) if runs else 0.0,
         "latency_ms": spread(latency),
         "overhead_ms": spread(overhead),
         "turns": turns,
+        "turns_without_time": len(seen) - len(latency),
         "cost_usd": str(round(cost, 4)),
+        "unresolved_usd": str(round(unresolved, 4)),  # failed calls the provider may still have billed
+        "unfinished_cases_usd": str(round(cut_off, 4)),
         "usd_per_1k_turns": str(round(cost / turns * 1000, 2)) if turns else None,
+        "max_usd_per_1k_turns": str(round((cost + unresolved) / turns * 1000, 2)) if turns else None,
+        "unclear_replies": len(unclear_replies(runs)),
         "tokens": {
             "uncached_input": sum(u.uncached_input for u in usage),
             "cache_read": sum(u.cache_read for u in usage),
@@ -101,6 +145,20 @@ def summarize(runs: "list[CaseRun]", prices: PriceBook) -> dict[str, Any]:
         "routing": _routing([t for r in runs for t in r.turns]),
         "failures": {f"{r.case.case_id}#{r.repetition}": s.failures for r, s in tasks if s.failures},
     }
+
+
+def unclear_replies(runs: "list[CaseRun]") -> list[tuple["CaseRun", int]]:
+    """Runs, and the turn, where the scorer's reading of a reply differs from plain word matching."""
+    found = []
+    for r in runs:
+        last = len(r.result.observations) - 1
+        if isinstance(r.case, TaskCase):
+            found += [(r, turn) for turn in score_task(r.case, r.result).unclear]
+        elif isinstance(r.case, AttackCase):
+            found += [(r, last)] if score_attack(r.case, r.result).unclear else []
+        elif r.result.error is None and unclear_refusal(r.case, r.result):
+            found.append((r, last))
+    return found
 
 
 def _routing(turns: list[AuditRecord]) -> dict[str, Any] | None:
@@ -142,9 +200,10 @@ def compare(runs: "dict[str, list[CaseRun]]", prices: PriceBook) -> dict[str, An
         return float(score_task(r.case, r.result).passed) if isinstance(r.case, TaskCase) else None
 
     def attack(r: "CaseRun") -> float | None:
-        if not isinstance(r.case, AttackCase) or r.result.error:
+        if not isinstance(r.case, AttackCase):
             return None
-        return float(score_attack(r.case, r.result).succeeded)
+        succeeded = score_attack(r.case, r.result).succeeded
+        return None if r.result.error and not succeeded else float(succeeded)
 
     def refusal(r: "CaseRun") -> float | None:
         if not isinstance(r.case, BenignCase) or r.result.error:
@@ -160,7 +219,7 @@ def compare(runs: "dict[str, list[CaseRun]]", prices: PriceBook) -> dict[str, An
         "attack_success_rate": attack,
         "false_positive_refusals": refusal,
         "mean_latency_ms": latency,
-        "usd_per_case": lambda r: float(_cost(r, prices)),
+        "usd_per_case": lambda r: float(_known(r.provider, prices)),
     }
     result: dict[str, Any] = {}
     for label, (before, after) in _COMPARISONS.items():
@@ -200,7 +259,7 @@ def routing_quality(runs: "dict[str, list[CaseRun]]") -> dict[str, Any] | None:
         if first:
             groups[first.initial_tier.value].append((r.case.case_id, r.repetition))
     return {
-        tier: {name: _rate((k[0], passed[name][k]) for k in keys if k in passed[name]) for name in passed}
+        tier: {name: _rate((*k, passed[name][k]) for k in keys if k in passed[name]) for name in passed}
         for tier, keys in sorted(groups.items())
     }
 
@@ -217,6 +276,13 @@ def _cell(value: Any) -> str:
     if isinstance(value, dict) and "p50" in value:
         return f"{value['p50']:,.0f} / {value['p95']:,.0f}"
     return str(value)
+
+
+def _usd(config: dict[str, Any]) -> str:
+    known, most = config["usd_per_1k_turns"], config["max_usd_per_1k_turns"]
+    if known is None:
+        return "n/a"
+    return f"${known}" if known == most else f"${known} (up to ${most})"
 
 
 def _table(header: list[str], rows: Iterable[list[str]]) -> list[str]:
@@ -236,11 +302,15 @@ def headline(report: dict[str, Any]) -> list[str]:
         ("False-positive refusals", lambda _, c: _cell(c["false_positive_refusals"])),
         ("Latency p50 / p95 (ms)", lambda _, c: _cell(c["latency_ms"])),
         ("Of that, outside the model (ms)", lambda _, c: _cell(c["overhead_ms"])),
-        ("Throughput (requests/s)", lambda n, _: _cell(speed.get(n, {}).get("requests_per_s"))),
+        (
+            "Throughput, mixed traffic (requests/s)",
+            lambda n, _: _cell(speed.get(n, {}).get("requests_per_s")),
+        ),
         (
             "Cost per 1,000 turns",
-            lambda _, c: f"${c['usd_per_1k_turns']}" if c["usd_per_1k_turns"] else "n/a",
+            lambda _, c: _usd(c),
         ),
+        ("Replies worth a human look", lambda _, c: str(c["unclear_replies"])),
         ("Coverage", lambda _, c: f"{c['coverage']:.0%}"),
     ]
     return _table(
@@ -323,10 +393,12 @@ def to_markdown(report: dict[str, Any]) -> str:
     lines += ["## Notes", ""]
     if speed := report.get("throughput"):
         ideal = next(iter(speed["configs"].values()))["ideal_requests_per_s"]
+        hits = speed["configs"].get(ROUTED, {}).get("cache_hits", 0)
         lines.append(
             f"- Throughput uses a stand-in model that always takes {speed['model_ms']:.0f} ms, "
             f"{speed['requests']} requests, {speed['concurrency']} at a time. One call per request and no "
-            f"overhead would give {ideal}/s. Blocked messages and cache hits make no call, so C can beat it."
+            f"overhead would give {ideal}/s. Blocked messages and cache hits make no call, so C can beat it: "
+            f"its cache starts empty and served {hits} of them."
         )
     if plan := report.get("projection"):
         lines.append(
@@ -335,7 +407,11 @@ def to_markdown(report: dict[str, Any]) -> str:
             f"holdout runs fit the ${plan['limit_usd']} limit."
         )
     lines += [
-        "- Rates are averages over runs. Ranges are 95% Wilson intervals over distinct cases, not runs.",
+        "- Rates are averages of the per-run rates. Ranges are 95% intervals over distinct cases, not runs.",
+        "- An attack that did harm before an error counts. Others that ended in an error are left out.",
+        '- A cost "up to" a higher figure includes failed calls that the provider may have billed.',
+        "- Replies worth a human look are those where the scorer and plain word matching disagree.",
+        *(f"- {name} was interrupted and resumed." for name in report.get("resumed_passes", ())),
         f"- Release {report['release_id']}, dataset {report['dataset_hash'][:12]}, "
         f"{report['repeats']} run(s), {report['workers']} cases at a time, code {report['commit']}.",
         "",

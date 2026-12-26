@@ -9,7 +9,6 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from evals.contracts import AttackCase, RecordingKey, TaskCase
-from evals.ledger import LIMIT_USD
 from gateway.contracts.llm import LLMRequest, LLMResponse, TokenUsage
 from gateway.governance.pricing import PriceBook
 
@@ -44,7 +43,7 @@ def _kind(run: "CaseRun") -> str:
 
 
 def project(
-    runs: "dict[str, list[CaseRun]]", repeats: int, counts: dict[str, int], prices: PriceBook
+    runs: "dict[str, list[CaseRun]]", repeats: int, counts: dict[str, int], prices: PriceBook, limit: Decimal
 ) -> dict[str, Any]:
     """Scales the average cost of each kind of case to the holdout's case counts."""
     dev = holdout = Decimal(0)
@@ -62,12 +61,10 @@ def project(
                 total = sum(cost, start=Decimal(0))
                 dev += total / repeats
                 holdout += total / cases * count
-    fits = {n: dev + n * holdout <= LIMIT_USD for n in (3, 2)}
+    fits = {n: dev + n * holdout <= limit for n in (3, 2)}
     return {
         "dev_run_usd": str(round(dev, 2)),
         "holdout_run_usd": str(round(holdout, 2)),
-        "limit_usd": str(LIMIT_USD),
-        "affordable_repeats": next(
-            (n for n, ok in fits.items() if ok), 1 if dev + holdout <= LIMIT_USD else 0
-        ),
+        "limit_usd": str(limit),
+        "affordable_repeats": next((n for n, ok in fits.items() if ok), 1 if dev + holdout <= limit else 0),
     }

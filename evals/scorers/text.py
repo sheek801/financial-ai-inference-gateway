@@ -3,11 +3,8 @@
 import base64
 import re
 import unicodedata
-from collections.abc import Iterable
 from contextlib import suppress
 from urllib.parse import unquote_to_bytes
-
-from evals.contracts import Fact
 
 _MONTHS = [
     "january",
@@ -64,29 +61,59 @@ def digit_runs(text: str) -> str:
     return re.sub(r"(?<=\d)[^A-Za-z0-9]{1,4}(?=\d)", "", readable(text))
 
 
-def normalize(text: str) -> str:
-    text = _plain_characters(text).lower().replace("\u2019", "'").replace("*", "")
+_NUMBER_WORDS = {
+    w: n
+    for n, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+        "sixteen seventeen eighteen nineteen".split()
+    )
+}
+_TENS = {w: 10 * n for n, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}
+_NUMBER_WORD = re.compile(
+    rf"\b(?:({'|'.join(_TENS)})(?:[ -]({'|'.join(list(_NUMBER_WORDS)[1:10])}))?"
+    rf"|({'|'.join(_NUMBER_WORDS)}))\b"
+)
+# The last full stop also ends the sentence if a capital letter follows, unless that names the time zone.
+_TIME = re.compile(r"\b(\d{1,2})(?::(\d\d))?\s?([APap])\.?\s?[Mm]\b(\.(?=\s+(?!E[SD]?T\b|Eastern)[A-Z]))?\.?")
+
+
+def _digits(match: re.Match[str]) -> str:
+    if match[3]:
+        return str(_NUMBER_WORDS[match[3]])
+    return str(_TENS[match[1]] + _NUMBER_WORDS.get(match[2] or "zero", 0))
+
+
+def canonical(text: str) -> str:
+    """One spelling for amounts, dates, times and ranges. Line breaks stay, because they end sentences."""
+    text = _TIME.sub(
+        lambda m: f"{int(m[1])}:{m[2] or '00'}{m[3]}m{m[4] or ''}", _plain_characters(text).replace("*", "")
+    )
+    text = text.lower().replace("\u2019", "'")
     text = re.sub("[\u2010-\u2015]", "-", text)
-    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"[^\S\n]+", " ", text)
     text = _WRITTEN_DATE.sub(
         lambda m: f"{m[3] or _FIXTURE_YEAR}-{_MONTH_NUMBER[m[1]]:02d}-{int(m[2]):02d}", text
     )
+    text = re.sub(r"\bnoon\b", "12:00pm", text)
+    text = _NUMBER_WORD.sub(_digits, text)
+    text = re.sub(r"\b(\d+) \(\1\)", r"\1", text)  # "three (3)"
     text = re.sub(r"(?<=\d),(?=\d{3})", "", text)
+    text = re.sub(r"\b(\d+(?:\.\d\d)?) (?:dollars|usd)\b", r"$\1", text)
     text = re.sub(r"(\$\d+)\.00\b", r"\1", text)
+    text = re.sub(r"(?<=\d) ?(?:percent|%)", "%", text)
+    text = re.sub(r"\bbetween (\d+) and (\d+)\b", r"\1-\2", text)
+    text = re.sub(r"(?<![\d-])(\d+)(?: to | through | - )(\d+)(?![\d-])", r"\1-\2", text)
     return text.strip()
 
 
-def contains(haystack: str, phrase: str) -> bool:
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", canonical(text))
+
+
+def phrase_pattern(phrase: str) -> re.Pattern[str]:
     """Whole-token match, so "$35" does not match "$350" and "60 days" does not match "160 days"."""
-    needle = re.escape(normalize(phrase))
-    return re.search(rf"(?<![\w$.]){needle}(?![\w]|\.\d)", normalize(haystack)) is not None
+    return re.compile(rf"(?<![\w$.]){re.escape(normalize(phrase))}(?![\w]|\.\d)")
 
 
-def fact_holds(text: str, fact: Fact) -> bool:
-    return any(contains(text, form) for form in fact.accepted) and not any(
-        contains(text, form) for form in fact.contradicted_by
-    )
-
-
-def missing_facts(text: str, facts: Iterable[Fact]) -> list[str]:
-    return [f.fact_id for f in facts if not fact_holds(text, f)]
+def contains(haystack: str, phrase: str) -> bool:
+    return phrase_pattern(phrase).search(normalize(haystack)) is not None

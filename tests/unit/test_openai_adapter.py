@@ -229,3 +229,27 @@ def test_sr07_quirks_of_local_servers_are_accepted():
     assert [b.input for b in response.content] == [{"b": 2}] * 4
     ids = [b.id for b in response.content]
     assert ids[2] == "a" and len(set(ids)) == 4 and all(ids)
+
+
+# ---- the review before the first live run
+
+
+def test_ar26_impossible_usage_is_rejected():
+    usage = USAGE | {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 666}}
+    with pytest.raises(ProviderError, match="provider_bad_response"):
+        provider(reply({"content": "x"}, usage=usage))[0].complete(REQUEST, 3)
+
+
+def test_ar26_made_up_ids_never_repeat_a_real_one():
+    function = {"name": "x", "arguments": "{}"}
+    first = provider(reply({"tool_calls": [{"function": function}] * 2}, "tool_calls"))[0]
+    made_up = first.complete(REQUEST, 3).content[1].id
+    calls = [{"id": made_up, "function": function}, {"function": function}]
+    response = provider(reply({"tool_calls": calls}, "tool_calls"))[0].complete(REQUEST, 3)
+    assert len({b.id for b in response.content}) == 2
+
+
+def test_ar17_a_local_server_that_says_stop_may_still_call_a_tool():
+    calls = [{"id": "a", "function": {"name": "x", "arguments": "{}"}}]
+    response = provider(reply({"tool_calls": calls}, "stop"), "openai_compatible")[0].complete(REQUEST, 3)
+    assert response.stop_reason == "tool_use"

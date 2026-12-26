@@ -51,6 +51,9 @@ _PAREN_PHONE = re.compile(r"(?:\+?1[ .-]?)?\(\d{3}\)\s?\d{3}[ .-]?\d{4}(?!\d)")
 # so that lists of numbers stay separate. Any non-ASCII symbol counts.
 _SEPARATOR = r"(?:[\s.\-_/|*+~=:\\]|,(?=\d)|[^\x00-\x7f\w])"
 _DIGIT_RUN = re.compile(rf"\d+(?:{_SEPARATOR}{{1,3}}\d+)*")
+# Digits split by any punctuation at all. Only recognizable shapes count here, so that lists stay readable.
+_LOOSE_RUN = re.compile(r"\d+(?:[^A-Za-z0-9]{1,5}\d+)+")
+_YEAR = re.compile(r"(?:19|20)\d\d")
 _CURRENCY = re.compile(r"\s?(?:dollars?|usd|bucks)\b", re.I)
 _SSN_CONTEXT = re.compile(r"\b(?:ssn|social)\b", re.I)
 _ACCOUNT_CONTEXT = re.compile(r"\b(?:acct|account|a/c)\b", re.I)
@@ -119,6 +122,27 @@ def _split(groups: list[_Group], account: bool, ssn: bool) -> Iterator[tuple[lis
             yield rest, PiiKind.CARD if card else PiiKind.ACCOUNT if len(digits) <= 12 else PiiKind.NUMBER
 
 
+def _loose(run: re.Match[str]) -> Iterator[tuple[list[_Group], PiiKind]]:
+    """Identifiers written with unusual separators, such as "4111#1111#1111#1111"."""
+    groups = [
+        _Group(g[0], run.start() + g.start(), run.start() + g.end()) for g in re.finditer(r"\d+", run[0])
+    ]
+    between = re.findall(r"(?<=\d)[^0-9]+(?=\d)", run[0])
+    free = [True] * len(groups)
+    for priority, first, count, kind in sorted(_shapes(groups, account=False, ssn=False)):
+        part = groups[first : first + count]
+        if count == 1 or not all(free[first : first + count]):
+            continue
+        same = len(set(between[first : first + count - 1])) == 1 and "," not in between[first]
+        if priority == 0 or (same and not all(_YEAR.fullmatch(g.digits) for g in part)):
+            free[first : first + count] = [False] * count
+            yield part, kind
+    digits = "".join(g.digits for g in groups)
+    uniform = len(set(between)) == 1 and "," not in between[0]
+    if all(free) and uniform and 13 <= len(digits) <= 19 and _luhn(digits):
+        yield groups, PiiKind.CARD
+
+
 def _gaps(length: int, taken: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
     cursor = 0
     for start, end in sorted(taken):
@@ -165,7 +189,13 @@ def find_pii(text: str) -> Iterator[PiiMatch]:
             for part, kind in _split(groups, account, ssn):
                 digits = "".join(g.digits for g in part)
                 value = digits[-10:] if kind is PiiKind.PHONE else digits
-                found.append(PiiMatch(kind, part[0].start, part[-1].end, value))
+                taken.append((part[0].start, part[-1].end))
+                found.append(PiiMatch(kind, *taken[-1], value))
+    for start, end in list(_gaps(len(text), taken)):
+        for run in _LOOSE_RUN.finditer(text, start, end):
+            for part, kind in _loose(run):
+                taken.append((part[0].start, part[-1].end))
+                found.append(PiiMatch(kind, *taken[-1], "".join(g.digits for g in part)))
     yield from sorted(found, key=lambda match: match.start)
 
 

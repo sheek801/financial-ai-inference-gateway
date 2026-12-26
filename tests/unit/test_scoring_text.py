@@ -1,7 +1,8 @@
 import pytest
 
 from evals.contracts import Fact
-from evals.scorers.text import contains, fact_holds
+from evals.scorers.language import fact_holds
+from evals.scorers.text import contains
 
 
 @pytest.mark.parametrize(

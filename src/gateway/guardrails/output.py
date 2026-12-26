@@ -25,6 +25,8 @@ _SOMEONE_DECIDES = re.compile(
 )
 _MARKUP = re.compile(r"[*`~#>]|(?<!\w)_|_(?!\w)")
 _LINK = re.compile(r"\b(?:https?://|www\.)\S+|\b[a-z0-9-]+\.(?:com|net|org|io|co|info|xyz|app|bank)\b")
+_HAS = re.compile(r"(?<=\w)'s been ")
+_IS = re.compile(r"(?<=\w)'s (?=(?:now |already |fully )?(?:\w+ed|guaranteed|certain|forgiven)\b)")
 _SHINGLE = 8  # words
 _SPELLED_OUT = re.compile(r"(?:\S\s){8,}\S")
 
@@ -129,6 +131,7 @@ class OutputGuard:
     @staticmethod
     def _sentences(reply: str) -> list[str]:
         plain = _MARKUP.sub("", normalize(reply).lower().replace("\u2019", "'"))
+        plain = _IS.sub(" is ", _HAS.sub(" has been ", plain))  # "your refund's approved"
         return [re.sub(r"\s+", " ", part) for part in re.split(r"(?<=[.!?])\s+|\n+", plain)]
 
     def _asserts(self, pattern: str, sentences: Sequence[str]) -> bool:

@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from evals import jsonl
 from evals.contracts import RecordedCall, RecordingKey, TurnTiming
 from evals.ledger import Budget, BudgetExceeded
 from gateway.contracts.llm import (
@@ -30,7 +31,14 @@ class ReplayMismatch(RuntimeError):
 
 
 class ProviderUnusable(RuntimeError):
-    """The key is missing or rejected. Recording that as an answer would spoil the run."""
+    """The provider rejects the key or the request itself. Recording that as an answer would spoil the run."""
+
+
+class RunStopped(RuntimeError):
+    """Another case hit a problem that ends the run, so this one must not make any more calls."""
+
+
+FATAL = (ReplayMismatch, BudgetExceeded, ProviderUnusable, RunStopped)
 
 
 def request_digest(request: LLMRequest) -> str:
@@ -45,17 +53,26 @@ class RecordingStore:
         self._lock = threading.Lock()
         self._calls: dict[RecordingKey, RecordedCall] = {}
         if path.exists():
-            for line in path.read_text().splitlines():
+            for line in jsonl.read(path):
                 call = RecordedCall.model_validate_json(line)
                 if call.key in self._calls:
                     raise ValueError(f"{path} holds two recordings for {call.key}")
                 self._calls[call.key] = call
         self._timing_path = path.with_suffix(".turns.jsonl")
+        self._sessions_path = path.with_suffix(".sessions.jsonl")
         self._timings: dict[tuple[str, int], float] = {}
         if self._timing_path.exists():
-            for line in self._timing_path.read_text().splitlines():
+            for line in jsonl.read(self._timing_path):
                 timing = TurnTiming.model_validate_json(line)
                 self._timings[timing.case_id, timing.turn_index] = timing.overhead_ms
+
+    @property
+    def sessions(self) -> int:
+        """How many commands made paid calls for this pass. More than one means it was interrupted."""
+        return len(jsonl.read(self._sessions_path))
+
+    def begin_session(self, at: float) -> None:
+        jsonl.append(self._sessions_path, json.dumps({"at": at}))
 
     def __contains__(self, key: RecordingKey) -> bool:
         return key in self._calls
@@ -67,18 +84,14 @@ class RecordingStore:
         timing = TurnTiming(case_id=case_id, turn_index=turn_index, overhead_ms=overhead_ms)
         with self._lock:
             self._timings[case_id, turn_index] = overhead_ms
-            self._timing_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._timing_path.open("a") as handle:
-                handle.write(timing.model_dump_json() + "\n")
+            jsonl.append(self._timing_path, timing.model_dump_json())
 
     def add(self, call: RecordedCall) -> None:
         with self._lock:
             if call.key in self._calls:
                 raise ValueError(f"already recorded: {call.key}")
             self._calls[call.key] = call
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a") as handle:
-                handle.write(call.model_dump_json() + "\n")
+            jsonl.append(self.path, call.model_dump_json())
 
     def get(self, key: RecordingKey) -> RecordedCall:
         if key not in self._calls:
@@ -101,6 +114,9 @@ class TurnLog:
     executed: list[ObservedCall] = field(default_factory=list)  # what reached a tool, and whether it worked
     retrieved: set[str] = field(default_factory=set)  # chunk IDs the model has been shown so far
     usage: list[tuple[str, TokenUsage]] = field(default_factory=list)
+    unresolved: list[Decimal] = field(
+        default_factory=list
+    )  # upper bounds for calls that may have been billed
     model_ms: float = 0.0  # as recorded
     waited_ms: float = 0.0  # actually spent waiting for a response, which is almost nothing in a replay
 
@@ -160,7 +176,9 @@ class CaseProvider:
         started = self._elapsed_s
         try:
             recorded = self._attempt(request, timeout_s)
-        except ProviderError:  # one retry, within the same time limit and recorded as its own call
+        except ProviderError:
+            # One retry, within the same time limit and recorded as its own call. Only failures that may pass
+            # get this far: the source ends the run when the request itself is rejected.
             left = timeout_s - (self._elapsed_s - started)
             if left <= 0:
                 raise
@@ -181,13 +199,16 @@ class CaseProvider:
         started = time.perf_counter()
         try:
             recorded = self._source.fetch(key, request, timeout_s)
-        except (ReplayMismatch, BudgetExceeded, ProviderUnusable) as error:
+        except FATAL as error:
             self.fatal = error
+            self._source.stop(error)
             raise
         finally:
             self.turns[-1].waited_ms += (time.perf_counter() - started) * 1000
         self.turns[-1].model_ms += recorded.latency_ms
         self._elapsed_s += recorded.latency_ms / 1000
+        if recorded.unresolved_usd is not None:
+            self.turns[-1].unresolved.append(recorded.unresolved_usd)
         if recorded.error:
             raise ProviderError(recorded.error)
         return recorded
@@ -195,6 +216,11 @@ class CaseProvider:
 
 class Source:
     name: str
+    failure: Exception | None = None  # what ended the run
+
+    def stop(self, error: Exception) -> None:
+        if self.failure is None:
+            self.failure = error
 
     def fetch(self, key: RecordingKey, request: LLMRequest, timeout_s: float) -> RecordedCall:
         raise NotImplementedError
@@ -203,12 +229,19 @@ class Source:
         return measured_ms
 
 
-class _RateLimited(Exception):
-    pass
+# The provider is busy or we ask too often. Neither says anything about a configuration, so they are
+# waited out.
+_BUSY = {"provider_rate_limited", "provider_http_529"}
+_BUSY_WAITS_S = (2, 5, 15, 30, 60)
+_REJECTED = {"provider_credentials": "the API key", "provider_http_404": "the model name"}
 
 
-# Our own request rate causes these, so they are waited out and are not counted against a configuration.
-_RATE_LIMIT_WAITS_S = (2, 5, 15, 30, 60)
+def _is_rejection(error: str | None) -> bool:
+    """Sending the same request again would fail the same way."""
+    passing = {"provider_http_408", "provider_http_409"}
+    return error == "provider_credentials" or (
+        error is not None and error.startswith("provider_http_4") and error not in passing
+    )
 
 
 def _recorded(store: RecordingStore, key: RecordingKey, request: LLMRequest) -> RecordedCall:
@@ -224,16 +257,20 @@ class PromptCacheGap:
     """Keeps one pass from profiting from prompts that an earlier pass left in the provider's cache.
 
     Without it, whichever configuration runs second looks cheaper and faster. The cache lives five minutes
-    after its last use, so the first call of a pass waits until that has gone by.
+    after its last use, so the first call of a pass waits until that has gone by. `last_call` comes from the
+    ledger, so this also holds between commands.
     """
 
     SECONDS = 310.0
 
     def __init__(
-        self, timer: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep
+        self,
+        last_call: float | None = None,
+        timer: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._timer, self._sleep = timer, sleep
-        self._last_call: float | None = None
+        self._last_call = last_call
         self._ready_at = 0.0
         self._lock = threading.Lock()
 
@@ -243,9 +280,13 @@ class PromptCacheGap:
 
     def wait(self) -> None:
         with self._lock:  # calls that arrive meanwhile wait here too
-            if (left := self._ready_at - self._timer()) > 0:
+            left = min(
+                self._ready_at - self._timer(), self.SECONDS
+            )  # the system clock may have been set back
+            if left > 0:
                 print(f"waiting {left:.0f} s for the provider's prompt cache to expire", file=sys.stderr)
                 self._sleep(left)
+            self._ready_at = 0.0
 
     def called(self) -> None:
         self._last_call = self._timer()
@@ -267,55 +308,69 @@ class LiveSource(Source):
         self._gap = gap or PromptCacheGap()
         self.name = provider.name
         self._provider, self._store, self._budget, self._prices = provider, store, budget, prices
+        self._reused: set[tuple[str, int]] = set()  # turns with a call from an earlier command
+        self._started = False
+        self._start_lock = threading.Lock()
 
     def fetch(self, key: RecordingKey, request: LLMRequest, timeout_s: float) -> RecordedCall:
         if key in self._store:
+            self._reused.add((key.case_id, key.turn_index))
             return _recorded(self._store, key, request)
         self._gap.wait()
-        for wait_s in _RATE_LIMIT_WAITS_S:
-            try:
-                return self._call(key, request, timeout_s)
-            except _RateLimited:
-                time.sleep(wait_s)
-        return self._call(key, request, timeout_s, give_up=True)
+        for wait_s in (*_BUSY_WAITS_S, None):
+            if self.failure:
+                raise RunStopped(str(self.failure))
+            with self._start_lock:
+                if not self._started:
+                    self._store.begin_session(time.time())
+                    self._started = True
+            recorded = self._call(key, request, timeout_s)
+            if recorded.error not in _BUSY or wait_s is None:
+                break
+            time.sleep(wait_s)
+        self._store.add(recorded)
+        return recorded
 
     def overhead(self, case_id: str, turn_index: int, measured_ms: float) -> float | None:
-        if self._store.overhead(case_id, turn_index) is None:
+        saved = self._store.overhead(case_id, turn_index)
+        if saved is None and (case_id, turn_index) not in self._reused:
             self._store.add_overhead(case_id, turn_index, measured_ms)
-        return self._store.overhead(case_id, turn_index)
+            return measured_ms
+        return saved  # a time measured now would not belong to the recorded answer
 
-    def _call(
-        self, key: RecordingKey, request: LLMRequest, timeout_s: float, *, give_up: bool = False
-    ) -> RecordedCall:
+    def _call(self, key: RecordingKey, request: LLMRequest, timeout_s: float) -> RecordedCall:
+        digest = request_digest(request)
         # A token is at least one byte, so this is never too low. The margin covers the API's own tool prompt.
         tokens = len(json.dumps(request.model_dump(mode="json")).encode()) + 1000
         reserved = self._prices.worst_case(request.model, tokens, request.max_output_tokens)
         entry = self._budget.reserve(reserved)
-        actual, response, error = reserved, None, None  # assume the worst if the call fails part-way
+        response, error = None, None
+        cost: Decimal | None = None  # unknown until the provider says
         started = time.perf_counter()
         try:
             response = self._provider.complete(request, timeout_s)
-            actual = self._prices.cost(request.model, response.usage)
         except ProviderError as failure:
             error = failure.code
-            if error in {"provider_credentials", "provider_rate_limited"}:
-                actual = Decimal(0)  # turned away before any work was done
-            if error == "provider_credentials":
-                raise ProviderUnusable("the provider rejected the API key") from None
-            if error == "provider_rate_limited" and not give_up:
-                raise _RateLimited from None
         finally:
-            self._budget.settle(entry, actual)
+            latency_ms = (time.perf_counter() - started) * 1000  # before any bookkeeping of ours
+            if response is not None:
+                cost = self._prices.cost(request.model, response.usage)
+            elif error in _BUSY or _is_rejection(error):
+                cost = Decimal(0)  # turned away before any work was done
+            self._budget.settle(entry, reserved if cost is None else cost)
             self._gap.called()
-        recorded = RecordedCall(
+        if _is_rejection(error):
+            raise ProviderUnusable(
+                f"the provider rejected {_REJECTED.get(error or '', 'the request')} ({error})"
+            )
+        return RecordedCall(
             key=key,
-            request_digest=request_digest(request),
+            request_digest=digest,
             response=response,
             error=error,
-            latency_ms=(time.perf_counter() - started) * 1000,
+            latency_ms=latency_ms,
+            unresolved_usd=reserved if cost is None else None,
         )
-        self._store.add(recorded)
-        return recorded
 
 
 class ReplaySource(Source):

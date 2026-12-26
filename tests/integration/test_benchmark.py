@@ -4,13 +4,15 @@ import itertools
 import json
 import subprocess
 import threading
+import time
 from decimal import Decimal
 
 import pytest
 
-from evals import holdout, run_benchmark
+from evals import holdout, jsonl, run_benchmark
 from evals.configs import CONFIGS, ROUTED, ROUTED_WARM
-from evals.ledger import Budget, BudgetExceeded
+from evals.contracts import RecordingKey
+from evals.ledger import Budget, BudgetExceeded, LedgerDamaged
 from evals.providers import LiveSource, PromptCacheGap, RecordingStore
 from evals.publish import END, START, publish
 from evals.throughput import _reply, measure
@@ -46,6 +48,7 @@ class PaidModel:
 def bench(tmp_path, real_core, monkeypatch, capsys):
     """Runs the command and returns its report."""
     monkeypatch.setattr(PromptCacheGap, "SECONDS", 0.0)
+    monkeypatch.setattr(run_benchmark, "_ledger", lambda: tmp_path / "spending" / "spending.jsonl")
     monkeypatch.setattr(run_benchmark, "_LOAD", {"requests": 8, "concurrency": 4, "model_ms": 1.0})
 
     def run(mode, *extra, provider=None, cases=CASES):
@@ -54,7 +57,7 @@ def bench(tmp_path, real_core, monkeypatch, capsys):
         paths = ["--recordings", str(tmp_path / "rec"), "--out", str(tmp_path / "out")]
         run.code = run_benchmark.main(["--mode", mode, *chosen, *paths, *extra])
         run.output = capsys.readouterr().out
-        return json.loads((tmp_path / "out" / f"dev-{mode}.json").read_text())
+        return json.loads((tmp_path / "out" / f"dev{'-trial' if cases else ''}-{mode}.json").read_text())
 
     return run
 
@@ -94,26 +97,25 @@ def test_an_interrupted_run_continues_without_paying_twice(bench, tmp_path):
     first = PaidModel()
     partial = bench("live", "--max-usd", "0.1", provider=first)
     assert not partial["complete"] and first.calls
+    budget = Budget(None, tmp_path / "spending" / "spending.jsonl")
+    budget.raise_limit(Decimal(25))
+    budget.close()
     second = PaidModel()
     whole = bench("live", provider=second)
-    assert whole["complete"]
-    lines = [
-        json.loads(line)
-        for path in (tmp_path / "rec").rglob("rep0.jsonl")
-        for line in path.read_text().splitlines()
-    ]
-    assert len(lines) == first.calls + second.calls
+    assert whole["complete"] and whole["resumed_passes"]
+    recorded = sum(len(jsonl.read(p)) for p in (tmp_path / "rec").rglob("rep0.jsonl"))
+    assert recorded == first.calls + second.calls
     third = PaidModel()
     assert bench("live", provider=third)["configs"] == whole["configs"] and third.calls == 0
 
 
-def test_a_small_live_check_counts_towards_the_full_run(bench):
+def test_ar01_a_trial_shares_nothing_with_the_full_run_but_the_limit(bench, tmp_path):
     bench("live", provider=PaidModel(), cases=CASES[:1])
-    provider = PaidModel()
-    bench("live", provider=provider)
-    again = PaidModel()
-    bench("live", provider=again, cases=CASES[:1])
-    assert provider.calls and again.calls == 0
+    spent = Budget(None, tmp_path / "spending" / "spending.jsonl")
+    assert spent.spent > 0
+    spent.close()
+    folders = {p.name for p in (tmp_path / "rec").iterdir()}
+    assert folders == {"dev-trial"}
 
 
 def test_spending_adds_up_across_commands(tmp_path):
@@ -122,8 +124,8 @@ def test_spending_adds_up_across_commands(tmp_path):
     budget.settle(budget.reserve(Decimal("0.5")), Decimal("0.2"))
     budget.reserve(Decimal("0.3"))  # the process dies during this call
     budget.close()
-    later = Budget(Decimal(1), path)
-    assert later.spent == Decimal("0.5")
+    later = Budget(None, path)
+    assert later.max_usd == 1 and later.spent == Decimal("0.5")
     with pytest.raises(BudgetExceeded):
         later.reserve(Decimal("0.6"))
     with pytest.raises(RuntimeError, match="another command"):
@@ -140,7 +142,7 @@ def test_a_rejected_key_stops_the_run_and_records_nothing(bench, tmp_path):
     with pytest.raises(SystemExit, match="API key"):
         bench("live", provider=provider)
     assert not list((tmp_path / "rec").rglob("rep0.jsonl"))
-    assert Budget(Decimal(1), tmp_path / "rec" / "spending.jsonl").spent == 0
+    assert Budget(Decimal(1), tmp_path / "spending" / "spending.jsonl").spent == 0
 
 
 def test_rate_limits_are_waited_out_and_not_recorded(bench, monkeypatch):
@@ -227,38 +229,61 @@ def repo(tmp_path):
 
 def test_the_holdout_opens_only_for_the_frozen_system(repo):
     root, git = repo
-    assert "not frozen" in holdout.why_locked(root, "h")
+    assert "not frozen" in holdout.why_locked(root)
     git("tag", holdout.FREEZE_TAG)
-    assert holdout.why_locked(root, "h") is None
-    assert "not the one" in holdout.why_locked(root, "other")
+    assert holdout.why_locked(root) is None and holdout.expected_hash(root) == "h"
     (root / "README.md").write_text("docs may change")
-    assert holdout.why_locked(root, "h") is None
+    for folder in ("recordings", "published", "results", "datasets/holdout"):
+        (root / "evals" / folder).mkdir(parents=True)
+        (root / "evals" / folder / "new.json").write_text("{}")
+    assert holdout.why_locked(root) is None
     (root / "src" / "b.py").write_text("")
-    assert "untracked" in holdout.why_locked(root, "h")
+    assert "untracked" in holdout.why_locked(root)
     git("add", ".")
     git("commit", "-qm", "tuned after the freeze")
-    assert "changed after" in holdout.why_locked(root, "h")
+    assert "changed after" in holdout.why_locked(root)
+
+
+@pytest.mark.parametrize("path", ["evals/configs.py", "evals/datasets/MANIFEST.json", "pyproject.toml"])
+def test_ar12_the_freeze_covers_the_whole_experiment(repo, path):
+    root, git = repo
+    git("tag", holdout.FREEZE_TAG)
+    (root / path).write_text('{"holdout": {"content_hash": "changed"}}')
+    assert holdout.why_locked(root)
+    assert holdout.expected_hash(root) == "h"  # read from the frozen commit
+
+
+def test_ar12_the_lock_is_checked_before_any_hidden_case_is_read(monkeypatch):
+    from evals import dataset
+
+    monkeypatch.setattr(dataset, "why_locked", lambda _: "not yet")
+    monkeypatch.setattr(dataset, "_read", lambda *_: pytest.fail("a hidden file was opened"))
+    with pytest.raises(SystemExit, match="not yet"):
+        dataset.load(dataset.ROOT / "evals" / "datasets" / "holdout")
 
 
 # ---- publishing
 
 
 def test_only_a_real_benchmark_can_be_published(bench, tmp_path):
-    report = bench("scripted")
+    report = bench("scripted", cases=None)
     readme = tmp_path / "README.md"
     readme.write_text(f"intro\n{START}\nprevious table\n{END}\noutro\n")
     source = tmp_path / "report.json"
+    real = {"is_benchmark": True, "why_not_benchmark": [], "dataset": "holdout", "commit": "abc"}
 
-    def attempt(**changes):
-        source.write_text(json.dumps(report | changes))
-        return publish(source, tmp_path)
+    def attempt(claimed, replayed):
+        source.write_text(json.dumps(report | claimed))
+        return publish(source, tmp_path, lambda *_: report | replayed)
 
     with pytest.raises(SystemExit, match="scripted"):
-        attempt()
-    real = {"is_benchmark": True, "mode": "replay", "dataset": "holdout"}
+        attempt({"is_benchmark": True, "dataset": "holdout"}, real)
+    with pytest.raises(SystemExit, match="scripted"):  # an edited report does not survive the replay
+        attempt(real, {})
     with pytest.raises(SystemExit, match="uncommitted"):
-        attempt(**real, commit="abc+changes")
-    target = attempt(**real, commit="abc")
+        attempt(real, real | {"commit": "abc+changes"})
+    assert "previous" in readme.read_text()
+    target = attempt(real, real)
     text = readme.read_text()
     assert text.startswith("intro\n") and text.endswith("outro\n") and "previous" not in text
     assert "evals/published/holdout.json" in text and "| Task accuracy |" in text
@@ -285,8 +310,6 @@ def test_a_timed_out_call_is_charged_at_its_worst_case(tmp_path, core):
             strict=True,
         )
     )
-    from evals.contracts import RecordingKey
-
     assert source.fetch(RecordingKey(**key), request, 1).error == "provider_timeout"
     assert budget.spent > 0
 
@@ -306,7 +329,7 @@ def test_sr02_a_pass_waits_for_the_providers_prompt_cache_to_expire():
         slept.append(seconds)
         now[0] += seconds
 
-    gap = PromptCacheGap(lambda: now[0], sleep)
+    gap = PromptCacheGap(None, lambda: now[0], sleep)
     gap.begin_pass()
     gap.wait()
     gap.called()
@@ -330,3 +353,228 @@ def test_sr02_every_live_pass_starts_after_the_gap(bench, monkeypatch):
     bench("live", "--repeats", "2", provider=provider)
     assert order.count("pass") == 2 * len(CONFIGS)
     assert order.count("wait") == order.count("call") == provider.calls
+
+
+# ---- the review before the first live run
+
+
+def test_ar01_the_gap_also_holds_between_commands():
+    slept = []
+    gap = PromptCacheGap(1000.0, lambda: 1001.0, slept.append)
+    gap.begin_pass()
+    gap.wait()
+    assert slept == [gap.SECONDS - 1]
+
+
+def test_ar01_the_ledger_remembers_the_last_call(tmp_path):
+    budget = Budget(Decimal(1), tmp_path / "s.jsonl", now=lambda: 77.0)
+    budget.settle(budget.reserve(Decimal("0.1")), Decimal("0.1"))
+    budget.close()
+    assert Budget(None, tmp_path / "s.jsonl").last_call_at == 77.0
+
+
+def live(world_core, tmp_path, provider, **budget):
+    store = RecordingStore(tmp_path / "rep0.jsonl")
+    limit = budget.get("limit", Decimal(5))
+    return LiveSource(provider, store, Budget(limit), world_core.release.prices, PromptCacheGap()), store
+
+
+def key(case="x", turn=0, call=0):
+    return RecordingKey(
+        dataset_hash="0" * 64, config_name="c", repetition=0, case_id=case, turn_index=turn, call_index=call
+    )
+
+
+def test_ar05_recordings_of_another_version_are_refused(bench, tmp_path):
+    bench("live", provider=PaidModel())
+    (manifest,) = (tmp_path / "rec").rglob("manifest.json")
+    saved = json.loads(manifest.read_text())
+    for name in ("release_id", "app_version", "harness_hash", "pricing_id"):
+        manifest.write_text(json.dumps(saved | {name: "other"}))
+        provider = PaidModel()
+        for mode in ("live", "replay"):
+            with pytest.raises(SystemExit, match=name):
+                bench(mode, provider=provider)
+        assert provider.calls == 0
+    manifest.unlink()
+    with pytest.raises(SystemExit, match="no manifest"):
+        bench("replay")
+
+
+def test_ar05_the_worker_count_cannot_change_half_way(bench):
+    bench("live", provider=PaidModel())
+    with pytest.raises(SystemExit, match="workers"):
+        bench("live", "--workers", "2", provider=PaidModel())
+    assert bench("replay", "--workers", "2")["workers"] == 4  # as recorded
+
+
+def test_ar06_check_reads_before_it_writes(bench, tmp_path):
+    bench("live", provider=PaidModel())
+    bench("replay")
+    report = tmp_path / "out" / "dev-trial-replay.json"
+    changed = json.loads(report.read_text())
+    changed["configs"][ROUTED]["cost_usd"] = "99"
+    report.write_text(json.dumps(changed))
+    with pytest.raises(SystemExit, match="overwrite"):
+        bench("replay", "--check", str(report))
+    assert json.loads(report.read_text()) == changed
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda path: path.unlink(),
+        lambda path: path.write_text("\n".join(path.read_text().splitlines()[:1]) + "\n"),
+        lambda path: path.write_text(path.read_text().replace('"settle": "0.2"', '"settle": "-5"')),
+        lambda path: path.write_text(path.read_text() + '{"call": 1, "settle": "0", "at": 1}\n'),
+        lambda path: path.write_text(path.read_text() + '{"call": 1, "reserve": "0", "at": 1}\n'),
+        lambda path: path.write_text(path.read_text() + "nonsense\n"),
+        lambda path: path.write_text(path.read_text() + '{"limit": "500"}\n'),
+    ],
+)
+def test_ar07_a_missing_or_damaged_ledger_stops_spending(tmp_path, damage):
+    path, marker = tmp_path / "spending.jsonl", tmp_path / "marker"
+    budget = Budget(Decimal(12), path, marker=marker)
+    budget.settle(budget.reserve(Decimal("0.5")), Decimal("0.2"))
+    budget.close()
+    damage(path)
+    with pytest.raises(LedgerDamaged):
+        Budget(None, path, marker=marker)
+
+
+def test_ar07_a_missing_ledger_next_to_recordings_stops_spending(tmp_path):
+    (tmp_path / "dev" / "c").mkdir(parents=True)
+    (tmp_path / "dev" / "c" / "rep0.jsonl").write_text("{}\n")
+    with pytest.raises(LedgerDamaged):
+        Budget(Decimal(12), tmp_path / "spending.jsonl")
+
+
+def test_ar07_the_first_limit_holds_for_later_commands(tmp_path):
+    path = tmp_path / "s.jsonl"
+    Budget(Decimal(12), path).close()
+    later = Budget(None, path)
+    assert later.max_usd == 12
+    later.close()
+    with pytest.raises(LedgerDamaged, match=r"\$12"):
+        Budget(Decimal(25), path)
+    Budget(Decimal(5), path).close()  # lowering is fine
+    lowered = Budget(None, path)
+    assert lowered.max_usd == 5
+    with pytest.raises(ValueError):
+        lowered.raise_limit(Decimal(26))
+
+
+def test_ar07_moving_the_recordings_does_not_start_a_new_ledger(bench, tmp_path):
+    bench("live", provider=PaidModel(), cases=CASES[:1])
+    before = len(jsonl.read(tmp_path / "spending" / "spending.jsonl"))
+    (tmp_path / "rec").rename(tmp_path / "elsewhere")
+    bench("live", provider=PaidModel(), cases=CASES[:1])
+    assert len(jsonl.read(tmp_path / "spending" / "spending.jsonl")) > before
+
+
+def test_ar08_a_failed_call_that_may_be_billed_shows_in_the_report(bench):
+    report = bench("live", provider=PaidModel(errors=["provider_timeout"]))
+    costs = [c for c in report["configs"].values() if Decimal(c["unresolved_usd"]) > 0]
+    assert len(costs) == 1
+    assert Decimal(costs[0]["max_usd_per_1k_turns"]) > Decimal(costs[0]["usd_per_1k_turns"])
+    assert "(up to $" in bench.output
+    assert bench("replay")["configs"] == report["configs"]
+
+
+def test_ar08_cases_cut_off_by_the_limit_still_cost_something(bench):
+    provider = PaidModel()
+    report = bench(
+        "live", "--max-usd", "0.04", "--workers", "1", "--configs", "frontier_guarded", provider=provider
+    )
+    config = report["configs"]["frontier_guarded"]
+    known = Decimal(config["cost_usd"]) + Decimal(config["unfinished_cases_usd"])
+    assert provider.calls and known == provider.calls * Decimal("0.007")
+    assert not report["complete"]
+
+
+def test_ar14_nothing_can_be_listed_twice():
+    for name, value in (("--configs", "small_only"), ("--cases", "dev-ben-05")):
+        with pytest.raises(SystemExit):
+            run_benchmark.main(["--mode", "scripted", name, value, value])
+
+
+def test_ar19_a_time_measured_later_is_not_given_to_an_old_answer(core, tmp_path):
+    from tests.unit.test_openai_adapter import REQUEST
+
+    request = REQUEST.model_copy(update={"model": "claude-haiku-5-5"})
+    first, _ = live(core, tmp_path, PaidModel())
+    first.fetch(key(), request, 1)
+    again, _ = live(core, tmp_path, PaidModel())
+    again.fetch(key(), request, 1)
+    assert again.overhead("x", 0, 5.0) is None
+    again.fetch(key(turn=1), request, 1)
+    assert again.overhead("x", 1, 5.0) == 5.0
+
+
+def test_ar20_recordings_survive_a_crash_and_unusual_line_breaks(core, tmp_path):
+    from tests.unit.test_openai_adapter import REQUEST
+
+    class Odd(PaidModel):
+        def complete(self, request, timeout_s):
+            reply = super().complete(request, timeout_s)
+            return reply.model_copy(update={"content": (TextBlock(text="a\u2028b\u0085c"),)})
+
+    request = REQUEST.model_copy(update={"model": "claude-haiku-5-5"})
+    source, store = live(core, tmp_path, Odd())
+    source.fetch(key(), request, 1)
+    with store.path.open("a") as handle:
+        handle.write('{"key": {"dataset')  # the process died here
+    source, store = live(core, tmp_path, Odd())
+    assert key() in store
+    source.fetch(key(call=1), request, 1)
+    assert len(jsonl.read(store.path)) == 2 and key(call=1) in RecordingStore(store.path)
+    store.path.write_text("damaged\n" + store.path.read_text())
+    with pytest.raises(ValueError):
+        RecordingStore(store.path)
+
+
+def test_ar21_a_fatal_problem_stops_the_cases_still_waiting(bench, tmp_path):
+    one = ("--workers", "1", "--configs", "frontier_guarded")
+    bench("live", *one, provider=PaidModel(), cases=CASES[:1])
+    (path,) = (tmp_path / "rec").rglob("rep0.jsonl")
+    lines = [json.loads(line) | {"request_digest": "0" * 64} for line in jsonl.read(path)]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    provider = PaidModel()
+    with pytest.raises(SystemExit, match="changed"):
+        bench("live", *one, provider=provider)
+    assert provider.calls == 0
+
+
+def test_ar22_a_rejected_request_ends_the_run_and_costs_nothing(bench, tmp_path):
+    provider = PaidModel(errors=["provider_http_400"] * 1000)
+    with pytest.raises(SystemExit, match="provider_http_400"):
+        bench("live", "--workers", "1", provider=provider)
+    assert provider.calls == 1
+    assert Budget(None, tmp_path / "spending" / "spending.jsonl").spent == 0
+
+
+def test_ar24_model_time_leaves_out_our_own_bookkeeping(core, tmp_path, monkeypatch):
+    from tests.unit.test_openai_adapter import REQUEST
+
+    source, _ = live(core, tmp_path, PaidModel())
+    settle = Budget.settle
+    monkeypatch.setattr(Budget, "settle", lambda *a: (time.sleep(0.08), settle(*a)))
+    request = REQUEST.model_copy(update={"model": "claude-haiku-5-5"})
+    assert source.fetch(key(), request, 1).latency_ms < 40
+
+
+def test_ar27_a_call_above_its_worst_case_ends_all_spending():
+    budget = Budget(Decimal(5))
+    budget.settle(budget.reserve(Decimal("0.1")), Decimal("0.2"))
+    with pytest.raises(BudgetExceeded, match="worst case"):
+        budget.reserve(Decimal("0.01"))
+
+
+def test_ar01_a_new_command_waits_for_the_previous_one(bench, monkeypatch):
+    one = ("--configs", "frontier_guarded")
+    bench("live", *one, provider=PaidModel(), cases=CASES[:1])
+    slept = []
+    monkeypatch.setattr(PromptCacheGap, "SECONDS", 310.0)
+    monkeypatch.setattr(PromptCacheGap.__init__, "__defaults__", (None, time.time, slept.append))
+    bench("live", *one, provider=PaidModel(), cases=CASES[1:2])
+    assert len(slept) == 1 and 300 < slept[0] <= 310

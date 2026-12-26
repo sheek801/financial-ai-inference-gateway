@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import RunnableConfig
 
-from gateway.cache.admission import has_identifier, why_not_shareable
+from gateway.cache.admission import why_not_shareable
 from gateway.cache.question import QuestionReader
 from gateway.cache.turn import TurnCache
 from gateway.contracts.audit import Action, GuardrailStage, GuardrailVerdict, RouteDecision
@@ -177,7 +177,7 @@ def _cached(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     shown = _documents(ctx)
     if (
         len(ctx.chunks) < len(answer.chunk_ids)
-        or has_identifier(answer.reply)
+        or why_not_shareable(message, answer.reply, shown.documents, ctx.output_guard, reader)
         or _problems(ctx, shown, answer.reply, last_try=True)
     ):
         ctx.cache.reject("failed_checks")
@@ -233,9 +233,13 @@ def _public(state: SessionState, ctx: TurnContext) -> dict[str, Any]:
     if reader is None or not ctx.cache.eligible or not ctx.chunks:
         return {}
     ctx.loop.purpose = "public_answer"
-    reply = ask_once(user_message(state["message"], ctx.chunks, None), ctx.loop)
+    outcome, reply = ask_once(user_message(state["message"], ctx.chunks, None), ctx.loop)
     ctx.loop.purpose = "agent_step"
-    if reply is None:
+    if outcome == "refused":
+        ctx.cache.reject("refused")
+        ctx.status, ctx.reply = TurnStatus.PROVIDER_REFUSAL, REFUSAL_REPLY
+        return _from_notes(state)
+    if outcome != "answered":
         ctx.cache.reject("no_public_answer")
         return {}
     shown = _documents(ctx)

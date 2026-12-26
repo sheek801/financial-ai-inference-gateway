@@ -136,8 +136,19 @@ def _complete(ctx: LoopContext, messages: tuple[Message, ...]) -> LLMResponse | 
     return response
 
 
+def _is_complete(response: LLMResponse) -> bool:
+    """Only a reply the provider finished normally may be used.
+
+    Any other stop reason, known or not, may have cut it off or voided it, and its tool calls must not run.
+    """
+    calls_tools = any(isinstance(b, ToolUseBlock) for b in response.content)
+    return response.stop_reason in ({"tool_use"} if calls_tools else {"end_turn", "stop_sequence"})
+
+
 def _proposes_write(response: LLMResponse) -> bool:
-    return any(isinstance(b, ToolUseBlock) and b.name in WRITES for b in response.content)
+    return _is_complete(response) and any(
+        isinstance(b, ToolUseBlock) and b.name in WRITES for b in response.content
+    )
 
 
 def _call_model(state: LoopState, runtime: Runtime[LoopContext]) -> dict[str, Any]:
@@ -153,8 +164,8 @@ def _call_model(state: LoopState, runtime: Runtime[LoopContext]) -> dict[str, An
     if ctx.deadline.remaining() <= 0:
         return update | {"outcome": "limit"}  # the user is no longer waiting, so nothing may come of it
     content = ctx.clean_reply(response.content)
-    if response.stop_reason == "max_tokens" or not content:
-        return update | {"outcome": "limit"}  # a cut-off reply or tool call is not usable
+    if not _is_complete(response) or not content:
+        return update | {"outcome": "limit"}
     wants_tools = any(isinstance(b, ToolUseBlock) for b in content)
     update["messages"] = (*state["messages"], Message(role="assistant", content=content))
     return update if wants_tools else update | {"outcome": "answered"}
@@ -202,15 +213,21 @@ def run_loop(messages: Sequence[Message], ctx: LoopContext) -> tuple[Outcome, tu
     return final["outcome"], final["messages"][len(messages) :]
 
 
-def ask_once(message: Message, ctx: LoopContext) -> str | None:
-    """A reply that used no tools, or None if the model wanted one or gave no usable reply."""
+def ask_once(message: Message, ctx: LoopContext) -> tuple[Literal["answered", "refused", "no_answer"], str]:
+    """One reply without tools. If the model wants a tool or gives no usable reply, there is no answer."""
     response = _complete(ctx, (message,))
-    if response is None or response.stop_reason in {"refusal", "max_tokens"} or ctx.deadline.remaining() <= 0:
-        return None
+    if response is None:
+        return "no_answer", ""
+    if response.stop_reason == "refusal":
+        return "refused", ""
+    if _proposes_write(response):
+        ctx.escalate(["risk.write_request"])
+    if not _is_complete(response) or ctx.deadline.remaining() <= 0:
+        return "no_answer", ""
     content = ctx.clean_reply(response.content)
     if not content or any(isinstance(b, ToolUseBlock) for b in content):
-        return None
-    return Message(role="assistant", content=content).text
+        return "no_answer", ""
+    return "answered", Message(role="assistant", content=content).text
 
 
 def customer_context(bank: Bank, principal: Principal) -> str:

@@ -8,13 +8,26 @@ import re
 
 from gateway.cache.question import QuestionReader, words
 from gateway.guardrails.claims import loose_numbers
+from gateway.guardrails.normalize import plain
 from gateway.guardrails.output import CITATION, Evidence, OutputGuard
 from gateway.guardrails.pii import redact
 
 _REFERENCE = re.compile(r"<[A-Z]+_\d+>|\b(?:acct|txn|tkt|act|ses|trc)_|REDACTED|\[REMOVED\]")
-_CAPITALIZED = re.compile(r"\b[A-Z][a-z]+\b")
+_CAPITALIZED = re.compile(r"\b(?:[A-Z][a-z]+|[A-Z]{2,})\b")
+_ACRONYMS = frozenset("ach atm pin us usd et est edt id faq".split())
+# A shared answer greets nobody, in any capitalization: "hi will, ...", "will, ...", "..., will."
+_GREETING = re.compile(
+    r"(?:^|[.!?\n])[\s*\"'(-]*(?:hi|hello|hey|dear|thanks|thank you|good \w+|welcome)\b", re.I
+)
+_OPENING = re.compile(r"(?:^|[.!?\n])[\s*\"'(-]*([a-z]+)\s*[,!:;-]", re.I)
+_CLOSING = re.compile(r",\s*([a-z]+)\s*(?:[.!?]|$)", re.I)
+# Something that happened to this customer, rather than a rule for everyone.
+_OUTCOME = re.compile(
+    r"\byour (?:\w+ ){1,3}(?:is|was|were|has|have|will be)(?: been| now| already)* "
+    r"(?:\w+ed|open|eligible|ineligible|forgiven|guaranteed|certain)\b"
+)
 _STARTS_SENTENCE = re.compile(r"(?:^|[.!?:\n])[\s*\"'(-]*$")
-_OPENERS = frozenset("yes no hi hello also however generally typically usually normally otherwise".split())
+_OPENERS = frozenset("yes no also however generally typically usually normally otherwise".split())
 
 
 def has_identifier(answer: str) -> bool:
@@ -29,7 +42,10 @@ def _names(body: str) -> set[str]:
         addressed = re.match(r"\s*[,!:;-]", body[match.end() :]) and word not in _OPENERS
         if addressed or not _STARTS_SENTENCE.search(body[: match.start()]):
             found.add(word)
-    return found
+        if match[0].isupper() and word not in _ACRONYMS:
+            found.add(word)
+    found |= {m[1].lower() for m in _OPENING.finditer(body)} - _OPENERS
+    return found | {m[1].lower() for m in _CLOSING.finditer(body)}
 
 
 def why_not_shareable(
@@ -51,11 +67,14 @@ def why_not_shareable(
     body = CITATION.sub(" ", answer)
     if any(char.isalpha() and not char.isascii() for char in body):
         return "unreadable"
+    spoken = re.sub(r"(?<=\w)'s (?=(?:been|\w+ed)\b)", " is ", plain(body))
+    if _GREETING.search(body) or _OUTCOME.search(spoken):
+        return "personal"
     source = " ".join(f"{documents[i][0]} {documents[i][1]}" for i in cited)
     if not loose_numbers(body) <= loose_numbers(source):
         return "unsupported_number"
     policy_words = words(source)
     borrowed = (words(body) & words(question)) - policy_words
-    if _names(body) - policy_words or any(not reader.is_known(word) for word in borrowed):
+    if _names(body) - policy_words - _ACRONYMS or any(not reader.is_known(word) for word in borrowed):
         return "customer_wording"
     return None

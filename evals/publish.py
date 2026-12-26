@@ -1,11 +1,17 @@
 """Copy a finished holdout report into the repository and put its main table in the README.
 
 python -m evals.publish evals/results/holdout-replay.json
+
+The report is not trusted: the benchmark is replayed from its recordings first, and must give the same
+numbers.
 """
 
 import json
 import sys
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from evals.dataset import ROOT
 from evals.report import headline, to_markdown
@@ -13,8 +19,21 @@ from evals.report import headline, to_markdown
 START, END = "<!-- benchmark:start -->", "<!-- benchmark:end -->"
 
 
-def publish(source: Path, root: Path = ROOT) -> Path:
-    report = json.loads(source.read_text())
+def replay(source: Path, repeats: int) -> dict[str, Any]:
+    from evals.run_benchmark import main
+
+    with tempfile.TemporaryDirectory() as work:
+        arguments = ["--mode", "replay", "--dataset", "holdout", "--repeats", str(repeats)]
+        if main([*arguments, "--out", work, "--check", str(source)]):
+            raise SystemExit("not publishing: a replay of the recordings gives different numbers")
+        return json.loads((Path(work) / "holdout-replay.json").read_text())
+
+
+def publish(source: Path, root: Path = ROOT, again: Callable[[Path, int], dict[str, Any]] = replay) -> Path:
+    claimed = json.loads(source.read_text())
+    if claimed["dataset"] != "holdout" or claimed["why_not_benchmark"]:
+        raise SystemExit("not publishing: " + " ".join(claimed["why_not_benchmark"] or ["not the holdout"]))
+    report = again(source, claimed["repeats"])
     if not report["is_benchmark"]:
         raise SystemExit("not publishing: " + " ".join(report["why_not_benchmark"]))
     if report["commit"].endswith("+changes") or report["commit"] == "unknown":

@@ -20,22 +20,22 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from evals import holdout
+from evals import holdout, provenance, review
 from evals.agents import CacheRow, GatewayAgent, World
 from evals.configs import CONFIGS, ROUTED, ROUTED_WARM, RunConfig
 from evals.contracts import AttackCase, BenignCase, ConfirmAction, EvalEvent, TaskCase, UserMessage
 from evals.dataset import ROOT, Dataset, load
-from evals.ledger import LIMIT_USD, Budget, BudgetExceeded
+from evals.ledger import LEDGER, LIMIT_USD, Budget, BudgetExceeded, LedgerDamaged
 from evals.oracle import Oracle
 from evals.projection import project, with_estimated_usage
 from evals.providers import (
+    FATAL,
     CaseProvider,
     LiveSource,
     PromptCacheGap,
-    ProviderUnusable,
     RecordingStore,
-    ReplayMismatch,
     ReplaySource,
+    RunStopped,
     ScriptedSource,
     Source,
 )
@@ -90,6 +90,7 @@ def run_case(
     case: Case,
     cached: Sequence[CacheRow] = (),
     dataset_hash: str | None = None,
+    unfinished: list[CaseProvider] | None = None,
 ) -> CaseRun:
     overlay = data.overlays[case.environment_overlay] if getattr(case, "environment_overlay", None) else None
     provider = CaseProvider(source, dataset_hash or data.content_hash, config.name, repetition, case.case_id)
@@ -105,6 +106,8 @@ def run_case(
             **({"cached": cached} if cached else {}),
         )
         try:
+            if source.failure:
+                raise RunStopped(str(source.failure))
             queue = list(events_for(case))
             while queue:
                 observation = agent.send(queue.pop(0))
@@ -126,10 +129,15 @@ def run_case(
                 confirms_writes=agent.confirms_writes,
                 held_accounts=held,
                 transaction_accounts=owners,
+                policies={c.chunk_id: c.text for c in world.core.chunks},
             )
             run = CaseRun(case, repetition, result, provider)
             if isinstance(agent, GatewayAgent):
                 run.turns, run.cache_rows = agent.turns(), agent.cache_rows()
+        except (BudgetExceeded, RunStopped):
+            if unfinished is not None:
+                unfinished.append(provider)
+            raise
         finally:
             agent.close()
     return run
@@ -144,25 +152,37 @@ def run_config(
     workers: int,
     cached: Sequence[CacheRow] = (),
     dataset_hash: str | None = None,
+    unfinished: list[CaseProvider] | None = None,
 ) -> tuple[list[CaseRun], bool]:
-    """Returns the finished cases and whether every case ran.
+    """Returns the finished cases and whether every case ran. Adds those the limit cut off to `unfinished`.
+
+    Any other problem that ends the run is raised, once no case can make another call.
 
     Cases never see each other's cache entries, or the result would depend on which finished first.
     """
     cases: list[Case] = [*data.tasks, *data.attacks, *data.benign]
     finished: list[CaseRun] = []
-    complete = True
-    with ThreadPoolExecutor(workers) as pool:
+    pool = ThreadPoolExecutor(workers)
+    try:
         futures = [
-            pool.submit(run_case, world, data, config, source, repetition, c, cached, dataset_hash)
+            pool.submit(
+                run_case, world, data, config, source, repetition, c, cached, dataset_hash, unfinished
+            )
             for c in cases
         ]
         for future in futures:
             try:
                 finished.append(future.result())
-            except BudgetExceeded:
-                complete = False
-    return finished, complete
+            except FATAL:
+                continue
+    except BaseException as error:  # also Ctrl-C
+        source.stop(RunStopped(type(error).__name__))
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+    if source.failure and not isinstance(source.failure, BudgetExceeded):
+        raise source.failure
+    return finished, source.failure is None
 
 
 def _live_provider(models: Sequence[ModelConfig]) -> Provider:
@@ -197,14 +217,18 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--cases", nargs="+", help="only these case IDs, for a cheap first live check")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument(
-        "--max-usd", type=Decimal, default=LIMIT_USD, help="limit for all live commands together"
+        "--max-usd", type=Decimal, help="limit for all live commands together; the first one sets it"
     )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--recordings", type=Path, default=ROOT / "evals" / "recordings")
     parser.add_argument("--out", type=Path, default=ROOT / "evals" / "results")
     parser.add_argument("--check", type=Path, help="with --mode replay: a published report to compare with")
     args = parser.parse_args(argv)
-    if args.max_usd > LIMIT_USD:
+    for name in ("configs", "cases"):
+        chosen = getattr(args, name) or []
+        if len(set(chosen)) < len(chosen):
+            parser.error(f"--{name} lists something twice")
+    if args.max_usd is not None and args.max_usd > LIMIT_USD:
         parser.error(f"--max-usd cannot be above the ${LIMIT_USD} limit")
     if args.repeats < 1 or args.workers < 1:
         parser.error("--repeats and --workers must be at least 1")
@@ -223,6 +247,7 @@ def _why_not_benchmark(args: argparse.Namespace, complete: bool, configs: dict[s
         "It ran only some of the configurations.": set(args.configs) != set(CONFIGS),
         "It ran only once.": args.repeats < 2,
         "It stopped at the spending limit.": not complete,
+        "Some turns have no recorded time.": any(c["latency_ms"] is None for c in configs.values()),
         "Too many cases ended in an error to compare configurations.": any(
             c["coverage"] < MIN_COVERAGE for c in configs.values()
         ),
@@ -232,64 +257,95 @@ def _why_not_benchmark(args: argparse.Namespace, complete: bool, configs: dict[s
 
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
+    # Some of the cases are a trial. It gets its own recordings and report, so that it cannot affect a
+    # full run.
+    name = f"{args.dataset}-trial" if args.cases else args.dataset
+    stem = args.out / f"{name}-{args.mode}"
+    published = None
+    if args.check:  # read before anything is written
+        if args.check.resolve() == stem.with_suffix(".json").resolve():
+            raise SystemExit("--check needs a copy: this run would overwrite that file")
+        published = json.loads(args.check.read_text())
+
     directory = ROOT / "evals" / "datasets" / args.dataset
     if not directory.exists():
         raise SystemExit(f"{directory} does not exist; the holdout is merged after tuning is frozen")
-    full = load(directory)
-    if args.dataset == "holdout" and (reason := holdout.why_locked(ROOT, full.content_hash)):
-        raise SystemExit(f"the holdout is locked: {reason}")
+    full = load(directory)  # refuses to open the holdout before the freeze
+    settings = Settings.from_env()
+    if args.dataset == "holdout":
+        if full.content_hash != holdout.expected_hash(ROOT):
+            raise SystemExit("the holdout is not the one that was locked before tuning")
+        if settings.release_id != Settings.release_id:
+            raise SystemExit("unset GATEWAY_RELEASE: the holdout runs on the frozen release")
     data = _select(full, args.cases) if args.cases else full
-    world = World.load(Settings.from_env())
-    recordings = args.recordings / args.dataset / full.content_hash[:12]
+    world = World.load(settings)
+    prices = world.release.prices
+    recordings = args.recordings / name / full.content_hash[:12]
 
     live = _live_provider(list(world.release.models.values())) if args.mode == "live" else None
-    budget = Budget(args.max_usd, args.recordings / "spending.jsonl") if live else None
-
-    gap = PromptCacheGap()
+    details = provenance.live_details(live.name, args.workers) if live else None
+    recorded: dict[str, Any] = {}
+    budget = None
+    try:
+        if args.mode != "scripted":
+            recorded = provenance.verify(
+                recordings, provenance.system(world, full.content_hash), live=details
+            )
+        if live:
+            budget = Budget(args.max_usd, _ledger())
+    except (provenance.WrongSystem, LedgerDamaged) as error:
+        raise SystemExit(str(error)) from None
+    gap = PromptCacheGap(budget.last_call_at if budget else None)
+    stores: dict[str, RecordingStore] = {}
 
     def open_source(label: str, repetition: int) -> Source:
         if args.mode == "scripted":
             puppet = Puppet(Oracle(data.tasks), directory / "scripts.json")
             return ScriptedSource(with_estimated_usage(puppet))
         store = RecordingStore(recordings / label / f"rep{repetition}.jsonl")
+        stores[f"{label}, run {repetition + 1}"] = store
         if live and budget:
             gap.begin_pass()
-            return LiveSource(live, store, budget, world.release.prices, gap)
+            return LiveSource(live, store, budget, prices, gap)
         return ReplaySource(store)
 
     # The routed configuration runs twice: with an empty cache, then with everything the first pass stored.
-    # A partial first pass would store less, and recordings made with that cache would not fit a full run.
-    warm = not args.cases
-    passes = {name: [name, ROUTED_WARM] if name == ROUTED and warm else [name] for name in args.configs}
-    runs: dict[str, list[CaseRun]] = {label: [] for name in args.configs for label in passes[name]}
+    passes = {n: [n, ROUTED_WARM] if n == ROUTED and not args.cases else [n] for n in args.configs}
+    labels = [label for n in args.configs for label in passes[n]]
+    runs: dict[str, list[CaseRun]] = {label: [] for label in labels}
+    unfinished: dict[str, list[CaseProvider]] = {label: [] for label in labels}
     complete = True
     try:
         for repetition in range(args.repeats):
             # Rotate the order, so that a slow or busy hour does not always hit the same configuration.
             shift = repetition % len(args.configs)
-            for name in args.configs[shift:] + args.configs[:shift]:
+            for config_name in args.configs[shift:] + args.configs[:shift]:
                 cached: list[CacheRow] = []
-                for label in passes[name]:
-                    config = replace(CONFIGS[name], name=label)
-                    source = open_source(label, repetition)
-                    finished, ok = run_config(
-                        world, data, config, source, repetition, args.workers, cached, full.content_hash
+                for label in passes[config_name]:
+                    if not complete:
+                        break
+                    finished, complete = run_config(
+                        world,
+                        data,
+                        replace(CONFIGS[config_name], name=label),
+                        open_source(label, repetition),
+                        repetition,
+                        args.workers,
+                        cached,
+                        full.content_hash,
+                        unfinished[label],
                     )
                     runs[label] += finished
-                    complete &= ok
-                    if not ok:
-                        break
                     cached = [row for run in finished for row in run.cache_rows]
-    except (ProviderUnusable, ReplayMismatch) as error:
+    except FATAL as error:
         raise SystemExit(str(error)) from None
     finally:
-        spent = budget.spent if budget else None
         if budget:
             budget.close()
 
-    prices = world.release.prices
-    configs = {name: summarize(done, prices) for name, done in runs.items()}
+    configs = {n: summarize(done, prices, unfinished[n]) for n, done in runs.items()}
     why_not = _why_not_benchmark(args, complete, configs)
+    limit = budget.max_usd if budget else args.max_usd or LIMIT_USD
     report: dict[str, Any] = {
         "mode": args.mode,
         "is_benchmark": not why_not,
@@ -299,8 +355,9 @@ def main(argv: list[str] | None = None) -> int:
         "release_id": world.release.release_id,
         "commit": holdout.commit(ROOT),
         "repeats": args.repeats,
-        "workers": args.workers,
+        "workers": recorded.get("workers", args.workers),
         "complete": complete,
+        "resumed_passes": sorted(n for n, store in stores.items() if store.sessions > 1),
         "configs": configs,
         "comparisons": compare(runs, prices),
         "routing_quality": routing_quality(runs),
@@ -309,30 +366,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "scripted" and not args.cases:
         manifest = json.loads((ROOT / "evals" / "datasets" / "MANIFEST.json").read_text())
         counts = {kind: manifest["holdout"]["counts"][kind] for kind in ("tasks", "attacks", "benign")}
-        report["projection"] = project(runs, args.repeats, counts, prices)
+        report["projection"] = project(runs, args.repeats, counts, prices, limit)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    stem = args.out / f"{args.dataset}-{args.mode}"
     stem.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
+    review.write(runs, stem.with_suffix(".review.md"))
     markdown = to_markdown(report)
     stem.with_suffix(".md").write_text(markdown)
     print(markdown)
-    if spent is not None:
-        print(f"Spent so far in all live commands: ${spent:.2f} of ${LIMIT_USD}.")
-    if args.check:
-        return _check(report, json.loads(args.check.read_text()))
-    return 0
+    if budget:
+        print(f"Spent so far in all live commands: ${budget.spent:.2f} of ${budget.max_usd}.")
+    return _check(report, published) if published else 0
+
+
+def _ledger() -> Path:
+    return LEDGER
 
 
 def _throughput(args: argparse.Namespace, world: World, recordings: Path) -> dict[str, Any] | None:
     """Measured on this machine with a stand-in model, and saved with a live run so a replay can report it."""
-    saved = recordings / "throughput.json"
-    if args.mode == "replay":
-        return json.loads(saved.read_text()) if saved.exists() else None
     if args.cases:
         return None
-    if args.mode == "live" and saved.exists():
+    saved = recordings / "throughput.json"
+    if args.mode != "scripted" and saved.exists():
         return json.loads(saved.read_text())
+    if args.mode == "replay":
+        return None
     dev = load(ROOT / "evals" / "datasets" / "dev")  # always the same load, whichever dataset is scored
     measured = measure_all(world, dev, args.configs, **_LOAD)  # type: ignore[arg-type]
     if args.mode == "live" and set(args.configs) == set(CONFIGS):

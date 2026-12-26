@@ -15,14 +15,14 @@ class Settings:
     data_dir: Path
     registry_dir: Path = _ROOT / "registry"
     corpus_dir: Path = _ROOT / "corpus"
-    release_id: str = "r005"
+    release_id: str = "r006"
     model_dir: Path = _ROOT / ".models"
 
     @classmethod
     def from_env(cls) -> Self:
         return cls(
             data_dir=Path(os.environ.get("GATEWAY_DATA_DIR", _ROOT / "var")),
-            release_id=os.environ.get("GATEWAY_RELEASE", "r005"),
+            release_id=os.environ.get("GATEWAY_RELEASE", "r006"),
             model_dir=Path(os.environ.get("GATEWAY_MODEL_DIR", _ROOT / ".models")),
         )
 

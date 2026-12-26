@@ -93,6 +93,15 @@ class AnthropicProvider:
             raise ProviderError("provider_credentials") from None
         except anthropic.APIStatusError as error:
             raise ProviderError(f"provider_http_{error.status_code}") from None
+        except anthropic.AnthropicError:
+            raise ProviderError("provider_bad_response") from None
+        try:
+            return self._read(reply)
+        except (AttributeError, KeyError, TypeError, ValueError):  # the SDK does not validate replies
+            raise ProviderError("provider_bad_response") from None
+
+    @staticmethod
+    def _read(reply: Any) -> LLMResponse:
         usage = reply.usage
         return LLMResponse(
             content=tuple(_from_api(b) for b in reply.content),

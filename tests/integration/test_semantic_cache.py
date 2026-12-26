@@ -375,7 +375,7 @@ def test_sr01_every_other_added_word_changes_the_signature(core, extra):
 def test_sr05_names_that_are_also_common_words_are_not_stored(cached, alice, reply):
     service = cached(script(say(f"{reply} [{CHUNK}]")))
     ask(service, alice, f"{QUESTION} Will")
-    assert decision(service).reason in {"customer_wording", "unreadable"} and rows(service) == []
+    assert decision(service).reason in {"customer_wording", "unreadable", "personal"} and rows(service) == []
 
 
 @pytest.mark.parametrize("opening", ["Yes, an", "Generally, an", "An"])

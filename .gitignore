@@ -26,3 +26,4 @@ evals/results/
 
 # Local embedding model
 .models/
+*.lock

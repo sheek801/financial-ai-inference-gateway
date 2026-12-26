@@ -8,7 +8,7 @@ from typing import Any
 
 from gateway.contracts.http import Principal
 from gateway.contracts.llm import Tier
-from gateway.determinism import IdGenerator
+from gateway.determinism import Clock, IdGenerator
 from gateway.errors import GatewayError
 from gateway.storage import Database
 from gateway.tools.authorization import permissions_hash
@@ -28,11 +28,14 @@ class Session:
 class _Lock:
     lock: threading.Lock = field(default_factory=threading.Lock)
     users: int = 0  # holding it or waiting for it
-    idle_since: datetime | None = None  # set by the first sweep that finds it unused
+    idle_since: datetime | None = None  # when its last user left
 
 
 class Sessions:
-    def __init__(self, db: Database, ids: IdGenerator, release_id: str, input_token_cap: int) -> None:
+    def __init__(
+        self, db: Database, ids: IdGenerator, clock: Clock, release_id: str, input_token_cap: int
+    ) -> None:
+        self._clock = clock
         self._db = db
         self._ids = ids
         self._release_id = release_id
@@ -119,7 +122,7 @@ class Sessions:
         finally:
             with self._guard:
                 entry.users -= 1
-                entry.idle_since = None
+                entry.idle_since = self._clock.now()
 
     def free_idle(self, now: datetime, idle_s: float, forget: Callable[[str], None]) -> None:
         """Drop the locks of sessions unused for `idle_s`, and call `forget` for each.
@@ -128,10 +131,8 @@ class Sessions:
         """
         with self._guard:
             for session_id, entry in list(self._locks.items()):
-                if entry.users:
+                if entry.users or entry.idle_since is None:
                     continue
-                if entry.idle_since is None:
-                    entry.idle_since = now
-                elif (now - entry.idle_since).total_seconds() >= idle_s:
+                if (now - entry.idle_since).total_seconds() >= idle_s:
                     del self._locks[session_id]
                     forget(session_id)

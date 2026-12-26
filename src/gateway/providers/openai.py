@@ -1,5 +1,6 @@
 """OpenAI, and local servers that speak its Chat Completions protocol, such as Ollama."""
 
+import itertools
 import json
 import os
 from typing import Any
@@ -152,13 +153,16 @@ class OpenAIProvider:
         choice, usage = reply.choices[0], reply.usage
         message = choice.message
         content: list[Block] = [TextBlock(text=message.content)] if message.content else []
+        given = {getattr(call, "id", None) for call in message.tool_calls or ()}
         used: set[str] = set()
         for number, call in enumerate(message.tool_calls or ()):
             if (getattr(call, "type", None) or "function") != "function":
                 continue
             call_id = getattr(call, "id", None)
             if not call_id or call_id in used:  # results are matched by ID, so each call needs its own
-                call_id = f"call_{position}_{number}"
+                call_id = next(
+                    new for n in itertools.count() if (new := f"call_{position}_{number}_{n}") not in given
+                )
             used.add(call_id)
             content.append(
                 ToolUseBlock(id=call_id, name=call.function.name, input=_arguments(call.function.arguments))
@@ -166,12 +170,15 @@ class OpenAIProvider:
         details = usage.prompt_tokens_details
         cached = (details.cached_tokens or 0) if details else 0
         written = (getattr(details, "cache_write_tokens", None) or 0) if details else 0
+        # Some local servers say "stop" when they mean that they want a tool.
+        wants_tool = choice.finish_reason == "stop" and any(isinstance(b, ToolUseBlock) for b in content)
+        finish = "tool_calls" if wants_tool else choice.finish_reason
         refused = bool(getattr(message, "refusal", None))
         return LLMResponse(
             content=tuple(content),
-            stop_reason="refusal" if refused else _STOP_REASONS.get(choice.finish_reason, "unknown"),
+            stop_reason="refusal" if refused else _STOP_REASONS.get(finish, "unknown"),
             usage=TokenUsage(
-                uncached_input=max(0, usage.prompt_tokens - cached - written),  # OpenAI's total includes both
+                uncached_input=usage.prompt_tokens - cached - written,  # OpenAI's total includes both
                 cache_read=cached,
                 cache_write=written,
                 output=usage.completion_tokens,

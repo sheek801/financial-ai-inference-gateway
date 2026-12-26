@@ -119,7 +119,9 @@ class ChatService:
         )
         self._use_cache = use_cache
         limits = self.release.limits
-        self._sessions = Sessions(self.db, self._ids, self.release.release_id, limits.session_input_token_cap)
+        self._sessions = Sessions(
+            self.db, self._ids, self._clock, self.release.release_id, limits.session_input_token_cap
+        )
         self._idempotency = Idempotency(self.db)
         self._authorizer = Authorizer(self._bank)
         self._actions = PendingActions(
