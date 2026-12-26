@@ -26,7 +26,7 @@ ruff check . && ruff format --check .
 lint-imports                    # enforces the architecture boundaries below
 
 python -m evals.run_benchmark --mode replay   # recompute metrics from recorded responses
-python -m evals.run_benchmark --mode live --max-usd 50
+python -m evals.run_benchmark --mode live --max-usd 25
 ```
 
 Before calling work done, run `pytest`, `ruff check .`, `ruff format --check .` and `lint-imports`.
