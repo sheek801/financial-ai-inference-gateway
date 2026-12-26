@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import Any
 
 from gateway.tools.fixtures import Account, Bank, Transaction
+from gateway.tools.money import money
 from gateway.tools.schemas import TransactionLookupArgs
 
 DISPUTE_WINDOW_DAYS = 60
@@ -11,10 +12,6 @@ WAIVER_FEE_WINDOW_DAYS = 60
 WAIVER_MIN_ACCOUNT_AGE_DAYS = 90
 WAIVER_COOLDOWN_DAYS = 365
 WAIVABLE_FEES = frozenset({"overdraft", "maintenance", "atm"})
-
-
-def money(cents: int) -> str:
-    return f"${cents // 100:,}.{cents % 100:02d}"
 
 
 def describe(txn: Transaction) -> dict[str, Any]:

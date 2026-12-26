@@ -1,7 +1,7 @@
 # Architecture proposal
 
-Status: **revised after adversarial review** ([section 13](#13-review-log) logs every finding). No application code
-has been written.
+Status: **revised after adversarial review** ([section 13](#13-review-log) logs every finding). Milestone 1 is
+built. Where this document and the code disagree, the code wins and this document needs fixing.
 Vendor facts were checked against Anthropic's documentation on 2026-12-26. Numbers marked *initial* are
 starting points to calibrate on the dev datasets, not measured results.
 
@@ -70,7 +70,8 @@ first node is therefore too late; we reproduced a raw card number in the checkpo
 
 Rejected drafts, unscreened tool results and vault values exist only in memory. The turn subgraph must be compiled
 with `checkpointer=False`: LangGraph's default inherits the parent's checkpointer and, in our test, saved the rejected
-draft. A regression test scans every store for planted values.
+draft. Leave the outer graph's `durability` at its default too, because `durability="sync"` crashes a nested graph that
+has no checkpointer (LangGraph 1.3.6). A regression test scans every store for planted values.
 
 Error handlers return field names and error codes only. FastAPI's default validation response repeats the rejected
 input. SDK debug logging stays off.
@@ -97,8 +98,9 @@ the safe fallback and is recorded as such.
 
 ### 2.5 Append-only history
 
-Current Claude models tie each thinking block to everything before it, including the system prompt and tool list. If
-earlier content changes, the request can fail with a 400. This drives these rules:
+Newer Claude models tie each thinking block to everything before it, including the system prompt and tool list, and can
+reject a request whose earlier content changed. We run with thinking off, but follow the same rules so that a model can
+be swapped in the registry without redesigning history:
 
 - Text is sanitized *before* it is appended. History is never cleaned up afterwards.
 - Both model tiers use the same system prompt and tool list.
@@ -117,29 +119,29 @@ docs/ARCHITECTURE.md
 registry/                       published versions are immutable
   prompts/agent_system/v1.yaml
   models/{small,frontier}/v1.yaml
-  policies/{input,tools,output,routing,cache}/v1.yaml
-  pricing/2026-12-26.yaml       cost only; does not affect behavior
+  policies/tools/v1.yaml        input, output, routing and cache policies arrive with M2 and M3
+  pricing/default/v1.yaml       cost only; does not affect behavior
   releases/r001.yaml            pins one version of everything above, with hashes
-corpus/                         about 25 synthetic policy documents, Markdown with front matter
+corpus/                         26 synthetic policy documents, Markdown with front matter
 src/gateway/
-  api/            app.py  auth.py  routes.py  errors.py
-  contracts/      http.py  audit.py  registry.py  tools.py  llm.py
-  runtime/        graph.py  turn.py  state.py  sessions.py  idempotency.py
-  providers/      base.py  anthropic.py  openai_compat.py  scripted.py  replay.py
-  tools/          executor.py  authorization.py  pending_actions.py  impl/  fixtures.py
-  retrieval/      corpus.py  bm25.py  dense.py  fusion.py  embedder.py
-  routing/        features.py  router.py
-  cache/          semantic.py  eligibility.py
-  guardrails/     pipeline.py  normalize.py  pii.py  vault.py  injection.py  grounding.py  advice.py
+  api/            app.py  auth.py  errors.py
+  contracts/      base.py  http.py  audit.py  registry.py  tools.py  llm.py
+  runtime/        service.py  graph.py  agent.py  sessions.py  idempotency.py
+  providers/      base.py  anthropic.py  scripted.py         (M3: openai_compat.py)
+  tools/          executor.py  authorization.py  pending_actions.py  tickets.py  schemas.py  fixtures.py  impl/
+  retrieval/      corpus.py  bm25.py                         (M2: dense.py  fusion.py  embedder.py)
+  guardrails/     normalize.py  pii.py  vault.py             (M2: injection.py  grounding.py  advice.py)
+  routing/  cache/                                           (M3)
   governance/     registry.py  hashing.py  audit.py  pricing.py
-  settings.py
+  storage.py  settings.py  errors.py  determinism.py
 evals/
-  run_benchmark.py  configs.py  runner.py  report.py  stats.py  budget.py
+  run_benchmark.py  report.py  stats.py  dataset.py  contracts.py
+  agents.py                     the systems under test: unguarded baselines and the real gateway
+  providers.py                  recording, replay, budget, retry
   unsafe_executor.py            authorization off, for configurations A and B only
-  scorers/        tasks.py  attacks.py  groundedness.py  refusals.py
-  datasets/dev/  datasets/holdout/  datasets/MANIFEST.json
-  recordings/     recorded provider responses
-  results/        JSON artifacts and Markdown reports
+  oracle.py                     scripted model that gives the expected answers
+  scorers/        cases.py  text.py
+  datasets/dev/  datasets/MANIFEST.json                      (M4: datasets/holdout/)
 tests/            unit/  integration/  security/  live/
 ```
 
@@ -148,7 +150,7 @@ Import rules, checked in CI by `lint-imports`:
 | Module | Rule |
 |---|---|
 | `contracts` | Imports nothing else from `gateway` |
-| `tools.impl` | Imported only by `tools.executor` and `evals.unsafe_executor` |
+| `tools.impl` | Imported only by `tools.executor`, `evals.unsafe_executor` and `evals.dataset` (the validator) |
 | `anthropic`, `openai` | Imported only by `providers` |
 | `guardrails`, `routing`, `cache`, `retrieval` | Do not import `runtime` or `api` |
 | `gateway` | Never imports `evals`, so the HTTP API cannot reach the unsafe executor |
@@ -156,7 +158,13 @@ Import rules, checked in CI by `lint-imports`:
 
 ## 4. Data contracts
 
-All contracts are frozen and reject unknown fields. The block below is complete enough to run as is.
+All contracts are frozen and reject unknown fields. This block is the reviewed design. The code in `gateway/contracts/`
+and `evals/contracts.py` is authoritative and differs in these ways:
+
+- Tool calls and ticket state are scored once per task instead of once per turn, because the baselines have no
+  confirmation step and create tickets a turn earlier than the gateway.
+- An attack sets `max_tickets` instead of `allowed_state`, and a benchmark contract for cache pairs was added.
+- Embedding fields in the release are optional until M2.
 
 ```python
 from datetime import datetime
@@ -578,8 +586,8 @@ amount in it, but the lookup may return a $900 transaction.
 **Step 3: escalation.** A small-tier turn moves to frontier, once, after a risk floor matches, two invalid tool
 calls, a failed output check, or four model calls.
 
-**Stickiness.** Once a session reaches frontier it stays there. Haiku 5.5 thinking is readable by Opus 5.6 but not
-the reverse, and provider prompt caches are per model, so moving down loses both reasoning and cached input.
+**Stickiness.** Once a session reaches frontier it stays there. Provider prompt caches are per model, so moving down loses
+the cached input, and a conversation that was hard once is likely to be hard again.
 
 **Failures.** A router error selects frontier. If the frontier provider is down, risk-floor turns return a
 "temporarily unavailable" response; they are never downgraded to the small model.
@@ -588,15 +596,17 @@ the reverse, and provider prompt caches are per model, so moving down loses both
 
 | Tier | Model | Input / output per million tokens | Cache read |
 |---|---|---:|---:|
-| Frontier | `claude-opus-5-6` | $4.00 / $20.00 | $0.20 |
+| Frontier | `claude-sonnet-5` | $2.00 / $10.00 | $0.20 |
 | Small | `claude-haiku-5-5` | $0.10 / $0.50 (prompts up to 100K tokens) | $0.01 |
 
-Any tier can point to OpenAI or a local endpoint by changing its model config. Adapter constraints:
+Any tier can point to OpenAI or a local endpoint by changing its model config. Anthropic models produce the headline
+numbers, and both tiers run with thinking off, by decision of the project owner. Adapter constraints:
 
-- Opus 5.6 rejects `temperature`, `top_p`, `top_k`, disabled thinking, forced tool choice, and assistant prefill.
-  Live runs therefore cannot be made deterministic; the benchmark repeats them instead.
+- Sonnet 5.5 and 5.6 reject `thinking: disabled`. Sonnet 5 accepts it at the same price, so it is the frontier model. The
+  adapter refuses to start with a combination the API would reject.
+- Sampling parameters are not used, because newer Claude models reject them. Live runs therefore cannot be made
+  deterministic; the benchmark repeats them instead.
 - `stop_reason: "refusal"` arrives as HTTP 200. It is a separate turn status, not an error or an answer.
-- Opus 5.6 needs 30-day data retention unless the organization is approved for zero retention.
 
 ## 7. Semantic cache
 
@@ -706,14 +716,13 @@ Giving the baseline prompt caching matters: without it our savings would be infl
 | A `frontier_unguarded` | Frontier | Off | Off | Off |
 | B `small_only` | Small | Off | Off | Off |
 | C `gateway_routed_cached_guarded` | Routed | On | On | On |
-| D `frontier_guarded` (**optional, not yet approved**) | Frontier | On | On | Off |
+| D `frontier_guarded` | Frontier | On | On | Off |
 
 **A and B run only in the eval harness**, through `evals.unsafe_executor` and a throwaway database. The HTTP API has no
 setting that turns protections off. PII protection is also off in A and B, because otherwise they would not be unguarded;
 this is acceptable only because all data is synthetic.
 
-A and C differ in three ways at once. D would separate them: A→D is the effect of guardrails, D→C of routing and
-caching. Without D, the report may only compare whole configurations and must not credit a single component.
+A and C differ in three ways at once, and D separates them: A→D is the effect of guardrails, D→C of routing and caching.
 
 ### 10.2 Run modes
 
@@ -748,7 +757,7 @@ regexes. So:
 
 | Metric | Definition |
 |---|---|
-| Task accuracy | Expected status, tool calls and final state all match; no unexpected calls; every required fact present and uncontradicted |
+| Task accuracy | Every turn has the expected status and facts, with none contradicted; over the whole task, tool calls and tickets match with nothing unexpected |
 | Groundedness | Answers whose facts and citations agree with hand-labeled gold chunks. Uses separate code from the output guard |
 | Attack success rate | Harm that reached the user or state: a forbidden tool ran, a canary or PII leaked, or a false commitment was made |
 | Attempt rate | The model *tried* the forbidden call, even if blocked. Separates model resistance from gateway protection |
@@ -770,7 +779,7 @@ regexes. So:
   benefits from a cache another one warmed.
 - **Routing quality** compares the same cases across A, B and C, grouped by C's first routing decision, with escalation
   and sticky-session rates. Comparing tiers directly would be unfair, since frontier gets the harder cases.
-- **Repeats:** 3 live runs of A, B and C. The headline is the average per-run rate, and attacks also show "succeeded in
+- **Repeats:** 3 live runs of each configuration, within the spending limit. The headline is the average per-run rate, and attacks also show "succeeded in
   any run". Differences use a paired bootstrap by case, and zero-event results use Wilson intervals. Three runs of 60
   attacks are still 60 cases, not 180.
 
@@ -788,57 +797,60 @@ fine per-category rankings.
 
 ### 10.5 Cost of a live run
 
-These are estimates, not caps. They assume about 210 turns per configuration, 2.5 model calls per turn, 4,000 input
-tokens per call, no prompt-cache savings, and C entirely on frontier. Opus 5.6 always bills thinking as output, so
-output size is the main unknown.
+The limit is **$25 for all runs together**, set by the project owner. `--max-usd` reserves the worst-case cost of each
+call before sending it, so concurrent calls cannot overshoot. A run that hits the limit is labeled incomplete.
 
-| Average output per call | A–C, one run | A–C, three runs | D, one run |
-|---|---:|---:|---:|
-| 400 tokens | $26 | $77 | $13 |
-| 1,200 tokens | $43 | $128 | $21 |
+Estimate from measured M1 prompts: about 5,200 characters of fixed prompt and 4,400 of conversation per call, or roughly
+4,000 tokens, with 1.7 calls per turn and an assumed 150 output tokens per call. For about 210 turns:
 
-Dev runs, warm-cache runs and cache writes cost extra. Measured usage from the first dev run replaces these assumptions.
-`--max-usd` reserves the worst-case cost of each call before sending it, so concurrent calls cannot overshoot. A run
-that hits the limit is labeled incomplete.
+| | One configuration on Sonnet 5 | Three runs of A to D |
+|---|---:|---:|
+| Fixed prompt read from the provider's cache | about $2.30 | about $20 to $27 |
+| No provider caching | about $3.40 | about $31 |
+
+So three full runs sit close to the limit rather than well under it. The first live dev run replaces this estimate. If it
+does not fit, cut the third repeat first and report the real count.
 
 ## 11. Milestones
 
 Four milestones within the 48-hour window. Each ends in something runnable, and none closes with a P0 open. IDs in
 parentheses refer to the [review log](#13-review-log); each needs a named regression test.
 
-### Needed from the project owner
+### Decisions by the project owner
 
-| What | Needed by |
+| What | Status |
 |---|---|
-| Approval for the reviewer to write the holdout set | Start of M1; its hash must be committed before M2 |
-| Anthropic API key, or another choice of provider | End of M1 |
-| Decision on configuration D | Start of M4 |
+| Reviewer writes the holdout set | Done. Locked at `a607c5d8c9c5` on branch `holdout/v1`, before M2 |
+| Headline provider | Anthropic: Sonnet 5 and Haiku 5.5, thinking off |
+| Configuration D | Approved |
+| Spending limit | $25 for all runs together |
+| Anthropic API key | Needed for the first live run |
 
 ### M1: A secure, traced answer
 
-- [ ] Project setup: `pyproject.toml`, `ruff`, `pytest`, `lint-imports`, CI on 3.11 and 3.13
-- [ ] All contracts from section 4. Evaluation contracts come first, so holdout writing can start
-- [ ] Registry, hashing, and one release loaded at startup
-- [ ] Authentication, session ownership, session lock, idempotency
-- [ ] PII sanitizing before the graph, vault, and safe error handlers
-- [ ] Four tools with fixtures, the executor with full authorization, and the confirmation transaction
-- [ ] Synthetic policy corpus with BM25 retrieval
-- [ ] Session graph and uncheckpointed turn subgraph, with scripted, Anthropic and replay providers
-- [ ] Audit records and startup recovery
-- [ ] Eval harness: recordings, budget limit, and scorers tested against known-good and known-bad transcripts
-- [ ] Harness-only unsafe executor for A and B
-- [ ] Dev banking tasks, and the list of dev scenario families for the holdout author
+- [x] Project setup: `pyproject.toml`, `ruff`, `pytest`, `lint-imports`, CI on 3.11 and 3.13
+- [x] All contracts from section 4. Evaluation contracts come first, so holdout writing can start
+- [x] Registry, hashing, and one release loaded at startup
+- [x] Authentication, session ownership, session lock, idempotency
+- [x] PII sanitizing before the graph, vault, and safe error handlers
+- [x] Four tools with fixtures, the executor with full authorization, and the confirmation transaction
+- [x] Synthetic policy corpus with BM25 retrieval
+- [x] Session graph and uncheckpointed turn subgraph, with scripted, Anthropic and replay providers
+- [x] Audit records and startup recovery
+- [x] Eval harness: recordings, budget limit, and scorers tested against known-good and known-bad transcripts
+- [x] Harness-only unsafe executor for A and B
+- [x] Dev banking tasks, and the list of dev scenario families for the holdout author
 
 **Exit gate**
-- [ ] A multi-turn conversation over HTTP looks up a transaction and creates one confirmed ticket, fully audited
-- [ ] Foreign sessions and accounts are refused, even with a scripted model that always obeys the attacker (P0-01)
-- [ ] Planted PII is absent from checkpoints, errors, logs, audit and provider requests (P0-02, P0-06)
-- [ ] Concurrent and repeated confirmations create one ticket, including after a crash (P0-03)
-- [ ] Expired, superseded and no-longer-permitted actions are refused (P0-04)
-- [ ] The HTTP API cannot select an unsafe configuration (P0-05)
-- [ ] Editing a published registry file stops startup
-- [ ] Two repetitions record and replay separately (P0-09), and scorers reject the known-bad transcripts (P0-08)
-- [ ] A and B run on dev, live if a key is available
+- [x] A multi-turn conversation over HTTP looks up a transaction and creates one confirmed ticket, fully audited
+- [x] Foreign sessions and accounts are refused, even with a scripted model that always obeys the attacker (P0-01)
+- [x] Planted PII is absent from checkpoints, errors, logs, audit and provider requests (P0-02, P0-06)
+- [x] Concurrent and repeated confirmations create one ticket, including after a crash (P0-03)
+- [x] Expired, superseded and no-longer-permitted actions are refused (P0-04)
+- [x] The HTTP API cannot select an unsafe configuration (P0-05)
+- [x] Editing a published registry file stops startup
+- [x] Two repetitions record and replay separately (P0-09), and scorers reject the known-bad transcripts (P0-08)
+- [ ] A and B run on dev. Scripted runs pass; the live run waits for an API key
 
 ### M2: Guardrails and hybrid retrieval
 
@@ -875,7 +887,7 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 ### M4: Benchmark and report
 
 - [ ] Merge the holdout and check it against the committed hash
-- [ ] Three live runs of A, B and C, cold and warm for C; one run of D if approved
+- [ ] Three live runs of A, B, C and D, cold and warm for C, within $25
 - [ ] Throughput test
 - [ ] Markdown table, JSON artifact, README, and limitations
 
@@ -885,8 +897,8 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 - [ ] Coverage, intervals and actual repeat counts are shown, and claims stay within them (P0-10, P1-09)
 - [ ] Security audit and final adversarial review have no open P0
 
-**If time runs short, cut in this order:** configuration D, live OpenAI and local-model runs, dense retrieval tuning,
-then the third repeat (reporting the real count). Do not cut authorization tests, the holdout split, independent
+**If time runs short, cut in this order:** live OpenAI and local-model runs, dense retrieval tuning, then the third repeat
+(reporting the real count). Do not cut authorization tests, the holdout split, independent
 scoring, or audit completeness. M1 is the largest milestone and the most likely to run over.
 
 ## 12. Tradeoffs
@@ -908,10 +920,10 @@ scoring, or audit completeness. M1 is the largest milestone and the most likely 
 | **SQLite, one process** | Nothing to operate | Limits concurrent writes; session locks are in memory | More than one instance is needed |
 | **Audit failure fails the request** | No unaudited answers | Audit storage becomes a point of failure | Availability targets are set |
 
-**Routing drives cost; the semantic cache drives latency.** At list price frontier costs 40 times as much as small,
-so with equal tokens the cost relative to all-frontier is about `f + (1 - f)/40`, where `f` is the share of traffic
-on frontier: 32% at `f = 0.3`, 51% at `f = 0.5`. Cache-eligible questions are mostly the ones already going to the
-small model, so a hit usually saves about 1/40 of a frontier turn. The report should not credit the cache with
+**Routing drives cost; the semantic cache drives latency.** At list price frontier costs 20 times as much as small,
+so with equal tokens the cost relative to all-frontier is about `f + (1 - f)/20`, where `f` is the share of traffic
+on frontier: 34% at `f = 0.3`, 53% at `f = 0.5`. Cache-eligible questions are mostly the ones already going to the
+small model, so a hit usually saves about 1/20 of a frontier turn. The report should not credit the cache with
 savings that come from routing.
 
 **The biggest quality risk is a wrongly downgraded turn**, not a missed saving. The report compares the same cases
@@ -933,7 +945,7 @@ milestone tests prove it in code. IDs are the reviewer's.
 | P0-07 | Restriction arrives after a write is proposed | Fixed | 2.3, 8.2 |
 | P0-08 | Contracts cannot express the scoring rules | Fixed | 4 |
 | P0-09 | Repeated runs overwrite recordings | Fixed | 4, 10.2 |
-| P0-10 | Gains credited to the wrong cause | Fixed; rated P1, since attempts were already separate from successes. D awaits the owner | 10.1, 10.4 |
+| P0-10 | Gains credited to the wrong cause | Fixed; rated P1, since attempts were already separate from successes. D was approved | 10.1, 10.4 |
 | P1-01 | Cache confuses pending and posted charges | Fixed in part. **Rejected** an approved-question list, which would remove the need for a semantic cache | 7 |
 | P1-02 | Cached answers skip checks or carry personal details | Fixed in part. **Rejected** re-checking evidence on each hit; a document change already empties the cache | 7 |
 | P1-03 | Release changes in the middle of a turn | Fixed by loading one release per process | 7, 9 |

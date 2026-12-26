@@ -13,7 +13,14 @@ AUTH = {"Authorization": "Bearer alice-key"}
 
 @pytest.fixture
 def client(make_service, bank):
-    service = make_service(script(use(TICKET), say("Please confirm the ticket.")))
+    service = make_service(
+        script(
+            use(("transaction_lookup", {"account_ref": "acct_alchk1", "merchant_contains": "volt"})),
+            say("It was $912.40."),
+            use(TICKET),
+            say("Please confirm the ticket."),
+        )
+    )
     keys = ApiKeys({hashlib.sha256(b"alice-key").hexdigest(): "cust_alice"}, bank)
     with TestClient(create_app(service, keys), raise_server_exceptions=False) as client:
         yield client
@@ -23,8 +30,12 @@ def body(**fields):
     return {"idempotency_key": str(uuid.uuid4())} | fields
 
 
-def test_ticket_over_http(client):
-    first = client.post("/v1/chat", headers=AUTH, json=body(message="Open a ticket")).json()
+def test_lookup_then_ticket_over_http(client):
+    looked_up = client.post("/v1/chat", headers=AUTH, json=body(message="My Volt charge?")).json()
+    assert looked_up["message"] == "It was $912.40."
+    first = client.post(
+        "/v1/chat", headers=AUTH, json=body(message="Open a ticket", session_id=looked_up["session_id"])
+    ).json()
     assert first["status"] == "awaiting_confirmation"
     confirmed = client.post(
         "/v1/chat",

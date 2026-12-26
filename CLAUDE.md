@@ -3,8 +3,7 @@
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
 
-**Status:** design phase. `docs/ARCHITECTURE.md` is the source of truth for the design. No application
-code exists yet, and the commands below start working in Milestone 1, when `pyproject.toml` lands.
+**Status:** Milestone 1 is built. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
 
 ## Stack
 
@@ -25,6 +24,8 @@ pytest -m live                  # provider smoke tests; needs credentials, costs
 ruff check . && ruff format --check .
 lint-imports                    # enforces the architecture boundaries below
 
+python -m evals.dataset evals/datasets/dev    # validate a dataset
+python -m evals.run_benchmark --mode scripted # check the harness; not a benchmark
 python -m evals.run_benchmark --mode replay   # recompute metrics from recorded responses
 python -m evals.run_benchmark --mode live --max-usd 25
 ```
@@ -36,8 +37,9 @@ Before calling work done, run `pytest`, `ruff check .`, `ruff format --check .` 
 These hold regardless of what the model outputs. `lint-imports` checks the import rules.
 
 1. **One path to tools.** Only `gateway.tools.executor` may import tool implementations. Every call goes
-   through schema validation, authorization, and audit there. The one exception is `evals.unsafe_executor`, which
-   runs the unguarded baselines and must stay unreachable from the HTTP API.
+   through schema validation, authorization, and audit there. The exceptions are `evals.dataset`, which
+   checks answer keys, and `evals.unsafe_executor`, which runs the unguarded baselines and must stay unreachable from
+   the HTTP API.
 2. **One path to models.** Only `gateway.providers` may import a vendor SDK.
 3. **Identity comes from authentication.** Never take a customer, role or account permission from a
    message, a model output, or the request body.
@@ -57,7 +59,9 @@ These hold regardless of what the model outputs. `lint-imports` checks the impor
 - A published file in `registry/` is immutable. To change it, add a new version and update the release.
 - Unit tests use the scripted provider. Its results are never reported as benchmark numbers.
 - In replay mode, a missing recording is an error. Never fall through to a live call.
-- Do not read or tune against `evals/datasets/holdout/`. Use `evals/datasets/dev/`.
+- The runtime models are `claude-sonnet-5` and `claude-haiku-5-5` with thinking off. Do not use Opus at runtime.
+- Live benchmark spending is capped at $25 for all runs together.
+- Do not read the `holdout/v1` branch or tune against `evals/datasets/holdout/`. Use `evals/datasets/dev/`.
 
 ## Multi-Model Workflow
 - Primary builder (Claude Opus 5.6): Implement features and coordinate reviews.

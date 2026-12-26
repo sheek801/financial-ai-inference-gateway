@@ -17,3 +17,6 @@ var/
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Generated reports; published ones are added in M4
+evals/results/

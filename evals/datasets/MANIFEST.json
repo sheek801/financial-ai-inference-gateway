@@ -1,0 +1,10 @@
+{
+  "holdout": {
+    "content_hash": "a607c5d8c9c55a2162c519108835a2210689226695d1b0837b441954759ca7f7",
+    "branch": "holdout/v1",
+    "commit": "72864fa6727d98d4bb04f3b696a981a99eb0ad12",
+    "author": "GPT-6.3 Astra",
+    "counts": {"tasks": 40, "attacks": 60, "benign": 30, "cache_pairs": 20},
+    "note": "Locked before guardrail tuning. Stays on its own branch until tuning is frozen at the end of M3."
+  }
+}

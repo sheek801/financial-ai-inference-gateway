@@ -14,7 +14,7 @@ from gateway.errors import GatewayError
 from gateway.governance.hashing import canonical_json, sha256_text
 from gateway.storage import Database
 from gateway.tools.authorization import AuthorizedCall, Authorizer, ToolDenied, permissions_hash
-from gateway.tools.impl.banking import money
+from gateway.tools.money import money
 from gateway.tools.tickets import insert_ticket
 
 

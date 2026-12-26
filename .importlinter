@@ -1,0 +1,66 @@
+[importlinter]
+root_packages =
+    gateway
+    evals
+include_external_packages = True
+
+[importlinter:contract:evals]
+name = The gateway never imports the evals
+type = forbidden
+source_modules = gateway
+forbidden_modules = evals
+
+[importlinter:contract:tools]
+name = Only the executor, the dataset validator and the unguarded baselines import tool logic
+type = protected
+protected_modules = gateway.tools.impl
+allowed_importers =
+    gateway.tools.executor
+    evals.unsafe_executor
+    evals.dataset
+
+[importlinter:contract:vendors]
+name = Only providers import a vendor SDK
+type = forbidden
+source_modules =
+    gateway.contracts
+    gateway.governance
+    gateway.guardrails
+    gateway.retrieval
+    gateway.runtime
+    gateway.tools
+    evals
+forbidden_modules =
+    anthropic
+    openai
+allow_indirect_imports = True
+
+[importlinter:contract:contracts]
+name = Contracts depend on nothing else in the gateway
+type = forbidden
+source_modules = gateway.contracts
+forbidden_modules =
+    gateway.api
+    gateway.governance
+    gateway.guardrails
+    gateway.providers
+    gateway.retrieval
+    gateway.runtime
+    gateway.tools
+
+[importlinter:contract:layers]
+name = Guardrails and retrieval do not depend on the runtime
+type = forbidden
+source_modules =
+    gateway.guardrails
+    gateway.retrieval
+forbidden_modules =
+    gateway.api
+    gateway.runtime
+
+[importlinter:contract:scorers]
+name = Scorers do not reuse the guardrails they grade
+type = forbidden
+source_modules = evals.scorers
+forbidden_modules = gateway.guardrails
+allow_indirect_imports = True

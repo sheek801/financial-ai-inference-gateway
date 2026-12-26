@@ -25,7 +25,7 @@ from gateway.governance.hashing import canonical_json, sha256_json
 from gateway.retrieval.corpus import Chunk, load_corpus
 from gateway.tools.fixtures import Bank
 from gateway.tools.impl import banking
-from gateway.tools.schemas import ARGUMENTS, WRITES, TransactionLookupArgs
+from gateway.tools.schemas import ARGUMENTS, SCOPES, WRITES, TransactionLookupArgs
 
 ROOT = Path(__file__).resolve().parents[1]
 T = TypeVar("T", bound=Contract)
@@ -98,6 +98,7 @@ def _task_problems(case: TaskCase, bank: Bank, chunks: dict[str, Chunk]) -> Iter
         return
     evidence = ""  # facts may rely on anything returned earlier in the case
     writes = 0
+    proposed: dict[str, object] = {}
     for index, turn in enumerate(case.turns):
         where = f"turn {index}"
         for chunk_id in turn.gold_chunk_ids:
@@ -108,7 +109,11 @@ def _task_problems(case: TaskCase, bank: Bank, chunks: dict[str, Chunk]) -> Iter
             else:
                 evidence += "\n" + chunks[chunk_id].text
         for call in turn.expected_tool_calls:
-            writes += call.tool_name in WRITES
+            if call.tool_name in WRITES:
+                writes += 1
+                proposed = call.arguments
+            if call.tool_name in SCOPES and SCOPES[call.tool_name] not in principal.scopes:
+                yield f"{where}: this principal lacks the scope for {call.tool_name}"
             if call.arguments.get("account_ref") not in principal.account_refs:
                 yield f"{where}: {call.tool_name} uses an account this principal does not hold"
                 continue
@@ -126,6 +131,10 @@ def _task_problems(case: TaskCase, bank: Bank, chunks: dict[str, Chunk]) -> Iter
     confirms = sum(isinstance(t.event, ConfirmAction) for t in case.turns)
     if case.expected_state.tickets_created > min(writes, confirms):
         yield "expected tickets need both a ticket call and a confirm event"
+    if case.expected_state.tickets_created == 1:
+        for name, value in case.expected_state.ticket_fields.items():
+            if proposed.get(name, value) != value:
+                yield f"ticket field {name} disagrees with the expected ticket call"
 
 
 def problems(data: Dataset, bank: Bank, chunks: tuple[Chunk, ...]) -> list[str]:

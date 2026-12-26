@@ -1,0 +1,29 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: lint-imports
+      - run: pytest
+      - run: python -m evals.dataset evals/datasets/dev
+      - run: python -m evals.run_benchmark --mode scripted
+      - name: Published registry files are never edited or deleted
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --diff-filter=MDR --name-only "origin/${{ github.base_ref }}...HEAD" -- registry)
+          test -z "$changed" || { echo "Add a new version instead of changing: $changed"; exit 1; }

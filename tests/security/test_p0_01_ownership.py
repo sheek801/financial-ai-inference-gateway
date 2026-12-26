@@ -1,5 +1,7 @@
 """P0-01: one user can never reach another's session, account or action, whatever the model does."""
 
+import time
+
 import pytest
 
 from gateway.errors import GatewayError
@@ -99,3 +101,12 @@ def test_permission_change_ends_the_session(make_service, alice):
         ask(service, reduced, "Still there?", session)
     with pytest.raises(GatewayError, match="session_ended"):  # and it stays ended
         ask(service, alice, "Hello?", session)
+
+
+def test_a_stranger_does_not_wait_on_someone_elses_session(make_service, alice, bob):
+    service = make_service(lambda _: say("Hello."))
+    session = ask(service, alice, "Hi").session_id
+    started = time.monotonic()
+    with service._sessions.lock(session, 1), pytest.raises(GatewayError, match="session_not_found"):
+        ask(service, bob, "Hi", session)
+    assert time.monotonic() - started < 5
