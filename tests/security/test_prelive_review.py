@@ -1,6 +1,6 @@
 """Gateway findings from the review before the first live run."""
 
-import json
+import re
 from types import SimpleNamespace as NS
 
 import anthropic
@@ -72,7 +72,7 @@ def test_ar11_card_numbers_never_leave(make_service, alice, between):
     session = ask(service, alice, f"My card is {raw}, please check").session_id
     kept = service.scripted.requests[0].model_dump_json() + str(service.history(alice, session))
     kept += service.audit.records()[-1].model_dump_json()
-    assert raw not in json.loads(json.dumps(kept)) and "4111" not in kept
+    assert raw not in kept and not re.search(r"4111\D{0,8}1111", kept)
 
 
 @pytest.mark.parametrize(

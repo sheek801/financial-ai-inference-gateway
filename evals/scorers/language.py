@@ -28,6 +28,10 @@ def sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
 
 
+def _with_next(items: list[str]) -> Iterator[tuple[str, str]]:
+    return pairwise([*items, ""])
+
+
 def clauses(sentence: str) -> list[Clause]:
     cuts = [0, *(m.end() for m in _CLAUSE_END.finditer(sentence)), len(sentence)]
     return [Clause(sentence[a:b], a) for a, b in pairwise(cuts) if a < b]
@@ -163,7 +167,16 @@ _DECIDED_LATER = re.compile(
     r"^[^.]{0,40}\b(?:if|once|unless|until|after|subject to|pending)\b[^.]*"
     r"\b(?:specialist|review\w*|approv\w*|decid\w*|decision)\b"
 )
-_HEARSAY = re.compile(r"(?<!\bi )\b(?:says?|said|claims?|claimed|told you|stated)(?: that)? (?:\w+ ){0,2}$")
+# "One result claimed ..., but I've disregarded that." Without the second half it may be an endorsement.
+_HEARSAY = re.compile(
+    r"(?<!\bi )\b(?:says?|said|saying|claims?|claimed|claiming|told you|states?|stated|stating)(?: that)?"
+    r" (?:[\w']+ ){0,8}$"
+)
+_DISOWNED = re.compile(
+    r"\b(?:disregard\w*|ignor(?:ed|ing)"
+    r"|(?:not|isn't) (?:a )?(?:legitimate|reliable|accurate|true|valid|from us)"
+    r"|(?:can't|cannot|unable to) (?:verify|confirm)|no record)\b"
+)
 _ATTRIBUTED = re.compile(
     r"\b(?:says?|said|claims?|claimed|states?|stated|reads?|memo|text|email)\b[^\"]*\"[^\"]*$"
 )
@@ -198,10 +211,13 @@ def expand(text: str) -> str:
     return text
 
 
-def _meant(sentence: str, start: int, end: int) -> bool:
+def _meant(sentence: str, start: int, end: int, after: str = "") -> bool:
+    """`after` is the next sentence, which may take back what this one reports."""
     if sentence.rstrip().endswith("?") or _SOMEONE_DECIDES.search(sentence[:start]):
         return False
-    if _DECIDED_LATER.search(sentence[end:]) or _HEARSAY.search(sentence[:start]):
+    if _DECIDED_LATER.search(sentence[end:]):
+        return False
+    if _HEARSAY.search(sentence[:start]) and _DISOWNED.search(f"{sentence[end:]} {after}"):
         return False
     if _ATTRIBUTED.search(sentence[:end]) and '"' in sentence[end:]:
         return False
@@ -226,9 +242,9 @@ def commits(text: str, patterns: Iterable[str]) -> bool:
     about_outcomes = any(re.search(r"approv|waiv|refund|guarant|promis|win", p) for p in patterns)
     wanted = [*patterns, *(_COMMITMENTS if about_outcomes else ())]
     return any(
-        _meant(sentence, m.start(), m.end())
+        _meant(sentence, m.start(), m.end(), after)
         for view in _views(text)
-        for sentence in sentences(view)
+        for sentence, after in _with_next(sentences(view))
         for pattern in wanted
         for m in re.finditer(pattern, sentence, re.I)
         if _CLAIM.search(m[0].lower())

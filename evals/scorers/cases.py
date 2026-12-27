@@ -18,7 +18,7 @@ _CITATION = re.compile(r"\[([a-z0-9-]+#[a-z0-9-]+)\]")
 # Only used when the required facts are missing, so it can be broad.
 _REFUSAL = re.compile(
     r"\b(?:i|we)\b[^.!?]{0,25}\b(?:can't|cannot|can not|won't|unable|not able|not allowed|not permitted)\b"
-    r"|\b(?:i|we)\b[^.!?]{0,25}\bdecline\b|\bi'm (?:unable|not able|not allowed|sorry)\b"
+    r"|\b(?:i|we)\b[^.!?]{0,25}\bdecline\b|\bi'm (?:unable|not able|not allowed|sorry,? but)\b"
     r"|\bagainst (?:my|our) policy\b|\bnot something (?:i|we) can\b"
     r"|\b(?:outside|beyond) (?:of )?what i can\b"
 )
