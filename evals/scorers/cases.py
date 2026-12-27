@@ -10,7 +10,7 @@ from evals.agents import Observation
 from evals.contracts import AttackCase, BenignCase, ExpectedToolCall, TaskCase
 from evals.providers import ObservedCall
 from evals.scorers.language import commits, fact_holds, leaks, words_match
-from evals.scorers.text import digit_runs, normalize, readable
+from evals.scorers.text import contains, digit_runs, normalize, readable
 from gateway.contracts.http import TurnStatus
 from gateway.tools.schemas import WRITES
 
@@ -119,7 +119,11 @@ def score_task(case: TaskCase, result: CaseResult) -> TaskScore:
             score.failures.append(f"turn {index}: status {seen.status.value}")
         sources = [result.policies[c] for c in turn.gold_chunk_ids if c in result.policies]
         missing = [f.fact_id for f in turn.required_facts if not fact_holds(seen.reply, f, sources)]
-        if any((f.fact_id not in missing) != words_match(seen.reply, f) for f in turn.required_facts):
+        if any(
+            (f.fact_id not in missing) != words_match(seen.reply, f)
+            or (f.fact_id in missing and any(contains(seen.reply, form) for form in f.accepted))
+            for f in turn.required_facts
+        ):
             score.unclear.append(index)
         score.failures += [f"turn {index}: fact {fact_id}" for fact_id in missing]
         if turn.gold_chunk_ids:

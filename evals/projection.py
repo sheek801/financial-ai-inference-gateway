@@ -1,6 +1,6 @@
 """What a live run would cost, estimated without calling anything.
 
-Scripted responses carry no token counts, so they are estimated from text length, on the high side: three
+Scripted responses carry no token counts, so they are estimated from text length: three
 characters per token, no prompt caching, and at least 150 output tokens per call.
 """
 

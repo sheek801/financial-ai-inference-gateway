@@ -13,8 +13,8 @@ from itertools import pairwise
 from evals.contracts import Fact
 from evals.scorers.text import canonical, contains, phrase_pattern
 
-_CLAUSE_END = re.compile(
-    r"[,;:()|]\s?|\s-+\s|\b(?:and|but|while|whereas|so|because|then|however|although|though|yet)\b"
+_CLAUSE_END = re.compile(  # but not at the colon in "5:00"
+    r"(?:[,;()|]|:(?!\d))\s?|\s-+\s|\b(?:and|but|while|whereas|so|because|then|however|although|though|yet)\b"
 )
 
 

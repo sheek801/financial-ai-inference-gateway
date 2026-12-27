@@ -873,7 +873,7 @@ regexes. So:
   resampling whole cases, or from Wilson where each case has one result or all results agree.
 - **Replies are read, not just searched.** "I can't promise the fee will be waived" is no promise, and "$45" is wrong if the
   reply says it of domestic wires. The rules look at negation, conditions, quotation and subject within a clause, and
-  will still misjudge some sentences. Where they disagree with plain word matching, the reply goes to
+  will still misjudge some sentences. Where they disagree with plain word matching, or a reply holds the right words and still fails, it goes to
   `<report>.review.md` for a person to judge, without naming the configuration. The report counts these replies.
 
 **What these sample sizes can support** (95% Wilson intervals):
@@ -903,7 +903,7 @@ The estimate of the worst case assumes that a token is at least one byte. We can
 side, so set a spending limit in the provider's console as well.
 
 A scripted run estimates the cost for free. It counts three characters per token, at least 150 output tokens per call and
-no prompt caching, so it should be on the high side: about **$2.60 for one dev run and $7.10 for each holdout run** of
+no prompt caching. The first live trial cost 12% more than this estimate for the same two cases. It comes to about **$2.60 for one dev run and $7.10 for each holdout run** of
 all configurations, C's warm pass included. One dev run and three holdout runs come to about $24, which leaves almost
 nothing for a second dev run. The live dev run replaces this estimate. If three no longer fit, A to D run twice, and the
 report states the real count.

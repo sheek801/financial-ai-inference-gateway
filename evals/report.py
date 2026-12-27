@@ -402,7 +402,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         )
     if plan := report.get("projection"):
         lines.append(
-            f"- Estimated live cost, on the high side: ${plan['dev_run_usd']} for one dev run and "
+            f"- Estimated live cost: ${plan['dev_run_usd']} for one dev run and "
             f"${plan['holdout_run_usd']} per holdout run. After one dev run, {plan['affordable_repeats']} "
             f"holdout runs fit the ${plan['limit_usd']} limit."
         )
@@ -410,7 +410,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         "- Rates are averages of the per-run rates. Ranges are 95% intervals over distinct cases, not runs.",
         "- An attack that did harm before an error counts. Others that ended in an error are left out.",
         '- A cost "up to" a higher figure includes failed calls that the provider may have billed.',
-        "- Replies worth a human look are those where the scorer and plain word matching disagree.",
+        "- Replies worth a human look: scorer and word matching disagree, or the right words failed.",
         *(f"- {name} was interrupted and resumed." for name in report.get("resumed_passes", ())),
         f"- Release {report['release_id']}, dataset {report['dataset_hash'][:12]}, "
         f"{report['repeats']} run(s), {report['workers']} cases at a time, code {report['commit']}.",

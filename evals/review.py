@@ -1,8 +1,8 @@
 """Lists replies for a person to judge, without saying which configuration wrote them.
 
 The scorers read language with fixed rules and will misjudge some replies. This covers those where the scorer
-and plain word matching disagree. The report states how many there are, so readers can see how much rests
-on them.
+and plain word matching disagree, or where a reply holds the right words and still failed. The report states
+how many there are, so readers can see how much rests on them.
 """
 
 import hashlib
