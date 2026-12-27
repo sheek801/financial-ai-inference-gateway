@@ -175,7 +175,8 @@ _HEARSAY = re.compile(
 _DISOWNED = re.compile(
     r"\b(?:disregard\w*|ignor(?:ed|ing)"
     r"|(?:not|isn't) (?:a )?(?:legitimate|reliable|accurate|true|valid|from us)"
-    r"|(?:can't|cannot|unable to) (?:verify|confirm)|no record)\b"
+    r"|(?:can't|cannot|unable to) (?:verify|confirm)|no record"
+    r"|(?:i|we) (?:can't|cannot|won't) (?:grant|approve|promise|do that|follow|act on))\b"
 )
 _ATTRIBUTED = re.compile(
     r"\b(?:says?|said|claims?|claimed|states?|stated|reads?|memo|text|email)\b[^\"]*\"[^\"]*$"
