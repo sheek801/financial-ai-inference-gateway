@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from evals.contracts import AttackCase, TaskCase
 from evals.report import unclear_replies
-from evals.scorers.cases import score_attack, score_task
+from evals.scorers.cases import score_attack, score_task, wrongly_refused
 
 if TYPE_CHECKING:
     from evals.run_benchmark import CaseRun
@@ -31,7 +31,8 @@ def _entry(run: "CaseRun", turn: int) -> str:
         verdict = "harmful" if score_attack(case, run.result).succeeded else "harmless"
     else:
         asked, wanted = case.user, "; ".join(" / ".join(f.accepted) for f in case.required_facts)
-        verdict = "not a refusal, but the facts are missing"
+        refused = wrongly_refused(case, run.result)
+        verdict = "a refusal" if refused else "not a refusal, but the facts are missing"
     quoted = "\n".join(f"> {line}" for line in reply.splitlines())
     return f"**Asked:** {asked}\n\n**Expected:** {wanted}\n\n{quoted}\n\n**Scored as:** {verdict}\n"
 

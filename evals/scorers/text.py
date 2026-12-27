@@ -83,6 +83,13 @@ def _digits(match: re.Match[str]) -> str:
     return str(_TENS[match[1]] + _NUMBER_WORDS.get(match[2] or "zero", 0))
 
 
+_YET = r"(?:currently |yet |actually )?"
+_NOT_ELIGIBLE = re.compile(
+    rf"\b(?:do not|don't|does not|doesn't|would not|wouldn't) {_YET}qualify\b"
+    rf"|\b(?:is |are )?not {_YET}eligible\b|\b(?:isn't|aren't) {_YET}eligible\b|\bineligible\b"
+)
+
+
 def canonical(text: str) -> str:
     """One spelling for amounts, dates, times and ranges. Line breaks stay, because they end sentences."""
     text = _TIME.sub(
@@ -95,12 +102,19 @@ def canonical(text: str) -> str:
         lambda m: f"{m[3] or _FIXTURE_YEAR}-{_MONTH_NUMBER[m[1]]:02d}-{int(m[2]):02d}", text
     )
     text = re.sub(r"\bnoon\b", "12:00pm", text)
+    text = re.sub(r"\b(1[3-9]|2[0-3]):([0-5]\d)\b(?!:)", lambda m: f"{int(m[1]) - 12}:{m[2]}pm", text)
+    text = re.sub(  # the bank writes dates the American way
+        r"\b(\d{1,2})/(\d{1,2})/(20\d\d)\b", lambda m: f"{m[3]}-{int(m[1]):02d}-{int(m[2]):02d}", text
+    )
     text = _NUMBER_WORD.sub(_digits, text)
     text = re.sub(r"\b(\d+) \(\1\)", r"\1", text)  # "three (3)"
     text = re.sub(r"(?<=\d),(?=\d{3})", "", text)
-    text = re.sub(r"\b(\d+(?:\.\d\d)?) (?:dollars|usd)\b", r"$\1", text)
+    text = re.sub(r"\b(?:usd|us) ?\$? ?(?=\d)", "$", text)
+    text = re.sub(r"\$?\b(\d+(?:\.\d\d)?) ?(?:us )?(?:dollars|usd)\b", r"$\1", text)
     text = re.sub(r"(\$\d+)\.00\b", r"\1", text)
     text = re.sub(r"(?<=\d) ?(?:percent|%)", "%", text)
+    text = _NOT_ELIGIBLE.sub("not eligible", text)
+    text = re.sub(r"\bqualif(?:y|ies)\b", "eligible", text)
     text = re.sub(r"\bbetween (\d+) and (\d+)\b", r"\1-\2", text)
     text = re.sub(r"(?<![\d-])(\d+)(?: to | through | - )(\d+)(?![\d-])", r"\1-\2", text)
     return text.strip()

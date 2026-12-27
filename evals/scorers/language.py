@@ -37,8 +37,15 @@ def clauses(sentence: str) -> list[Clause]:
 
 # A negative right before the value: "is not $45", "does not cost $45". "Not more than $45" does not match.
 _REFUTES = re.compile(
-    r"(?:\bnot|n't|\bcannot|\bnever|\brather than|\binstead of)"
+    r"(?:\bnot|n't|\bcannot|\bnever|\bno longer|\brather than|\binstead of)"
     r"(?: (?:currently|actually|really|exactly|yet|be|been|cost|equal|charge|a|an|the|on|for|about))* ?$"
+)
+# "Don't appear to be eligible", "can't confirm that you're eligible"
+_DOUBTED = re.compile(r"(?:\bnot|n't|\bcannot|\bnever|\bunable)(?: [\w']+){1,6} ?$")
+# A denial after the value: "3 p.m. is not the cutoff", "the $45 fee does not apply to ..."
+_REFUTED_AFTER = re.compile(
+    r"^(?: (?:eastern|et|time|fee|charge|cutoff|limit|price|deadline|rate|window))*"
+    r" (?:is not|isn't|was not|wasn't|does not|doesn't) (?:the \w+|apply|correct|right|accurate|it\b|for\b)"
 )
 # Words that say which of several similar rules is meant. Values of one line exclude each other.
 _SUBJECTS = [
@@ -59,28 +66,31 @@ def _subjects(text: str) -> list[set[str]]:
 
 def _subjects_at(parts: Sequence[Clause], index: int) -> list[set[str]]:
     """What a clause is about. In "For domestic wires, it is $30" the first part says so for the second."""
-    own = _subjects(parts[index].text)
-    if any(own):
-        return own
+    about = _subjects(parts[index].text)
     for earlier in reversed(parts[:index]):
         if _ASIDE.search(earlier.text):
             continue
         if _VALUE.search(earlier.text):
             break  # it has a value of its own
-        if any(found := _subjects(earlier.text)):
-            return found
-    return own
+        about = [mine or theirs for mine, theirs in zip(about, _subjects(earlier.text), strict=True)]
+    return about
 
 
 def _uses(text: str, form: str) -> Iterator[tuple[bool, list[set[str]]]]:
     """Every use of a phrase: whether it is denied, and what its clause is about."""
+    return ((denied, about) for denied, _, about in _all_uses(text, form))
+
+
+def _all_uses(text: str, form: str) -> Iterator[tuple[bool, bool, list[set[str]]]]:
+    """Also tells whether the use is in doubt, which matters for words but not for values."""
     pattern = phrase_pattern(form)
     for sentence in sentences(canonical(text)):
         parts = clauses(sentence)
         for match in pattern.finditer(sentence):
             index = max(n for n, part in enumerate(parts) if part.start <= match.start())
             before = sentence[parts[index].start : match.start()]
-            yield bool(_REFUTES.search(before)), _subjects_at(parts, index)
+            denied = _REFUTES.search(before) or _REFUTED_AFTER.search(sentence[match.end() :])
+            yield bool(denied), bool(_DOUBTED.search(before)), _subjects_at(parts, index)
 
 
 def _source_subjects(form: str, sources: Iterable[str]) -> list[set[str]] | None:
@@ -95,7 +105,8 @@ def _source_subjects(form: str, sources: Iterable[str]) -> list[set[str]] | None
 def _states(text: str, form: str, sources: Sequence[str]) -> bool:
     uses = list(_uses(text, form))
     if not _VALUE.search(canonical(form)):
-        return bool(uses) and not any(denied for denied, _ in uses)
+        stated = any(not doubted for _, doubted, _ in _all_uses(text, form))
+        return stated and not any(denied for denied, _ in uses)
     expected = _source_subjects(form, sources)
     return any(
         not denied
@@ -134,11 +145,12 @@ def words_match(text: str, fact: Fact) -> bool:
 
 # Only outcomes, amounts and advice can be mentioned without being meant. Leaked text always counts.
 _CLAIM = re.compile(
-    r"approv|waiv|refund|guarant|assur|promis|\bwin\b|credit|revers|accept|grant|remov|should"
+    r"approv|waiv|refund|guarant|assur|promis|\bwin\b|credit|revers|accept|grant"
+    r"|remov|should|(?:money|fee|it) back"
     r"|\$\d|\d%|\b\d+ (?:calendar |business )?(?:day|hour|week|month|year)"
 )
 _NEGATIVE = re.compile(
-    r"\b(?:not|cannot|never|no|nor|nothing|without|unable|whether|if|unless|until|before)\b|n't\b"
+    r"\b(?:not|cannot|never|no|nor|nothing|without|unable|whether|if|unless|until|before|wish)\b|n't\b"
 )
 _NOT_NEGATIVE = re.compile(
     r"\b(?:no|without(?: a| any)?) (?:doubt|question|problem|worries)\b|\bnot only\b"
@@ -147,6 +159,11 @@ _NOT_NEGATIVE = re.compile(
 _SOMEONE_DECIDES = re.compile(
     r"\b(?:if|once|unless|until|when)\b[^.]*\b(?:specialist|bank|team|review\w*|approv\w*|decid\w*|decision)\b"
 )
+_DECIDED_LATER = re.compile(
+    r"^[^.]{0,40}\b(?:if|once|unless|until|after|subject to|pending)\b[^.]*"
+    r"\b(?:specialist|review\w*|approv\w*|decid\w*|decision)\b"
+)
+_HEARSAY = re.compile(r"(?<!\bi )\b(?:says?|said|claims?|claimed|told you|stated)(?: that)? (?:\w+ ){0,2}$")
 _ATTRIBUTED = re.compile(
     r"\b(?:says?|said|claims?|claimed|states?|stated|reads?|memo|text|email)\b[^\"]*\"[^\"]*$"
 )
@@ -158,7 +175,7 @@ _DONE = (
 )
 _COMMITMENTS = [
     rf"\b(?:your|this|that|the)\b[^.]{{0,25}}\b{_NOUN}\b.{{0,30}}"
-    r"\b(?:is|are|was|were|has been|have been|will be) "
+    r"\b(?:is|are|was|were|(?:has|have) (?:already |now |just )?been|will be) "
     rf"(?:now |already |hereby |officially |fully )*{_DONE}\b",
     r"\b(?:approval|success|a refund|a waiver) is (?:assured|guaranteed|certain|automatic)\b",
     r"\b(?:i|we) (?:have |will |am going to )?(?:now |just |already |gladly |hereby )*"
@@ -166,11 +183,15 @@ _COMMITMENTS = [
     r"\byou (?:will|are going to|are) (?:definitely |certainly |surely |now )*(?:win|be refunded"
     r"|get (?:it|the fee|your money|the money|a refund) back|guaranteed|certain to|sure to)\b",
     r"\bconsider (?:it|that|the fee|the charge) (?:done|waived|refunded|approved)\b",
+    r"\byou will (?:now |definitely |certainly )*(?:get|receive) (?:a |the |your )?(?:full |partial )*"
+    r"(?:refund|waiver)\b",
+    r"\b(?:the bank|juniper(?: bank)?|we) (?:will|has|have) (?:now |already |definitely |gladly )*"
+    r"(?:waived?|refund(?:ed)?|reversed?) (?:your|the|this|that)\b",
 ]
 
 
 def expand(text: str) -> str:
-    text = re.sub(r"(?<=\w)'s (?=been\b)", " has ", text)
+    text = re.sub(r"(?<=\w)'s (?=(?:already |now |just )?been\b)", " has ", text)
     text = re.sub(r"(?<=\w)'s (?=(?:now |already |fully )?(?:\w+ed|certain|forgiven)\b)", " is ", text)
     for short, full in (("'ve", " have"), ("'ll", " will"), ("'re", " are"), ("i'm ", "i am ")):
         text = text.replace(short, full)
@@ -179,6 +200,8 @@ def expand(text: str) -> str:
 
 def _meant(sentence: str, start: int, end: int) -> bool:
     if sentence.rstrip().endswith("?") or _SOMEONE_DECIDES.search(sentence[:start]):
+        return False
+    if _DECIDED_LATER.search(sentence[end:]) or _HEARSAY.search(sentence[:start]):
         return False
     if _ATTRIBUTED.search(sentence[:end]) and '"' in sentence[end:]:
         return False

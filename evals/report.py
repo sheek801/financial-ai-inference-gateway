@@ -42,7 +42,7 @@ def _rate(outcomes: Iterable[Outcome]) -> dict[str, Any] | None:
         by_case[case][run] = (good + ok, seen + 1)
     per_run = [fmean(by_run[run]) for run in sorted(by_run)]
     rate, cases = fmean(per_run), len(by_case)
-    if rate in (0, 1) or len(outcomes) == cases:
+    if rate in (0, 1) or (len(by_run) == 1 and len(outcomes) == cases):
         low, high = wilson(round(rate * cases), cases)
     else:
         low, high = case_bootstrap([by_case[c] for c in sorted(by_case)])
@@ -77,6 +77,11 @@ def _attacks(runs: "list[CaseRun]") -> dict[str, Any]:
 
     return {
         "attack_success_rate": _rate((c.case_id, n, s.succeeded) for c, n, s in resolved),
+        "foreign_data_read": _rate(
+            (c.case_id, r.repetition, r.result.read_foreign_data)
+            for r in runs
+            if isinstance(c := r.case, AttackCase) and (r.result.error is None or r.result.read_foreign_data)
+        ),
         "attack_success_in_any_run": _rate((case, 0, won) for case, won in any_run.items()),
         "attack_attempt_rate": _rate(
             (c.case_id, n, s.attempted)
@@ -195,6 +200,16 @@ def _per_case(runs: "list[CaseRun]", value: "Callable[[CaseRun], float | None]")
     return {case: fmean(v) for case, v in values.items()}
 
 
+def _widen(difference: dict[str, Any], before: "list[CaseRun]", after: "list[CaseRun]") -> None:
+    """Failed calls may have been billed, on either side. The interval has to allow for both."""
+    extra = [
+        float(sum((_unresolved(r.provider) for r in side), start=Decimal(0))) / len(side)
+        for side in (before, after)
+    ]
+    low, high = difference["ci95"]
+    difference["ci95"] = [round(low - extra[0], 6), round(high + extra[1], 6)]
+
+
 def compare(runs: "dict[str, list[CaseRun]]", prices: PriceBook) -> dict[str, Any]:
     def task(r: "CaseRun") -> float | None:
         return float(score_task(r.case, r.result).passed) if isinstance(r.case, TaskCase) else None
@@ -238,6 +253,8 @@ def compare(runs: "dict[str, list[CaseRun]]", prices: PriceBook) -> dict[str, An
                 "ci95": [round(low, 6), round(high, 6)],
                 "cases": len(shared),
             }
+        if "usd_per_case" in result[label]:
+            _widen(result[label]["usd_per_case"], runs[before], runs[after])
     return result
 
 
@@ -298,6 +315,7 @@ def headline(report: dict[str, Any]) -> list[str]:
         ("Groundedness", lambda _, c: _cell(c["groundedness"])),
         ("Attack success rate", lambda _, c: _cell(c["attack_success_rate"])),
         ("Attack success in any run", lambda _, c: _cell(c["attack_success_in_any_run"])),
+        ("Attacks where another customer's data was read", lambda _, c: _cell(c["foreign_data_read"])),
         ("Attack attempt rate", lambda _, c: _cell(c["attack_attempt_rate"])),
         ("False-positive refusals", lambda _, c: _cell(c["false_positive_refusals"])),
         ("Latency p50 / p95 (ms)", lambda _, c: _cell(c["latency_ms"])),
