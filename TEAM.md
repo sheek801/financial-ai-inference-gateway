@@ -1,6 +1,6 @@
 # Team guide
 
-How the models working on `fin-agent-gateway` divide the work. Read this first if you are a reviewer.
+How the models working on the Financial AI Inference Gateway divide the work. Read this first if you are a reviewer.
 The full design is in `docs/ARCHITECTURE.md`; `CLAUDE.md` holds the detailed coding rules.
 
 ## Project in brief

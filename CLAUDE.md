@@ -1,7 +1,9 @@
-# fin-agent-gateway
+# Financial AI Inference Gateway
 
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
+
+The Python package keeps its first name, `fin-agent-gateway`. Do not rename it: recordings are tied to a hash of the code.
 
 **Status:** Milestones 1 to 3 are built. Milestone 4 is done: the holdout ran 3 times, and `evals/published/holdout.md` holds the result. Never push the
 `holdout/v1` or `holdout-run` branches. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.

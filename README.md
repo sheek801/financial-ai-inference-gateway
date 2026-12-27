@@ -1,6 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# fin-agent-gateway
+# Financial AI Inference Gateway
+
+[![CI](https://github.com/sheek801/financial-ai-inference-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sheek801/financial-ai-inference-gateway/actions/workflows/ci.yml)
 
 A gateway for an AI agent that handles simulated retail-banking support, and a benchmark that measures what its
 protections and routing actually achieve. All customers, accounts and policies are synthetic.
@@ -146,7 +148,7 @@ On the hidden set, 56% of routed turns stayed on Haiku and 11% moved up partway 
 Needs Python 3.11 or newer. Nothing here calls a paid API.
 
 ```bash
-git clone https://github.com/sheek801/fin-agent-gateway.git && cd fin-agent-gateway
+git clone https://github.com/sheek801/financial-ai-inference-gateway.git && cd financial-ai-inference-gateway
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 python -m gateway.retrieval.embedder    # one-time download of a 67 MB local model
@@ -205,3 +207,5 @@ hard spending limit, $25 unless you set a lower one.
 - Output checks cover amounts, dates, percentages and time limits, not every kind of false statement.
 - The OpenAI-compatible adapter has not been run against a real server yet.
 - One process only: session locks and the PII vault are in memory. There is no user interface.
+
+The Python package is still named `fin-agent-gateway`, its first name, because the recorded runs are tied to a hash of the code.

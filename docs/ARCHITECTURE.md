@@ -1,7 +1,7 @@
-# Architecture proposal
+# Financial AI Inference Gateway: architecture
 
-Status: **revised after adversarial review** ([section 13](#13-review-log) logs every finding). Milestones 1
-and 2 are built. Where this document and the code disagree, the code wins and this document needs fixing.
+Status: **revised after adversarial review** ([section 13](#13-review-log) logs every finding). All four
+milestones are built. Where this document and the code disagree, the code wins and this document needs fixing.
 Vendor facts were checked against Anthropic's documentation on 2026-12-26. Numbers marked *initial* are
 starting points to calibrate on the dev datasets, not measured results.
 
