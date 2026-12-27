@@ -1,0 +1,18 @@
+{
+  "dataset_hash": "a9258a6a552582cbee84d8e4132e46c7568cc504adada20694d182d5573b471a",
+  "release_id": "r007",
+  "prompt_hash": "08d08fb1a0ad60323d24fcba4fd922364aaacd184d2e6eeefaf33130c8624200",
+  "policy_hash": "115db8e61609ece40946efdf079dfa23c7a49dc02b1af13ffac4cb2ff8b092d7",
+  "model_config_hash": "65a82ea9ab7c17815ca0da991f8bea2ff0f3b9e3564ace153af9dd024ff59df9",
+  "corpus_hash": "fbae6f8ca6ca9d3212d1585266a07010a0e56f9e913b676fdf0d91abe0edf86b",
+  "tool_schema_hash": "68d0262053d696b2304823942bbc04af99b98a0834e3505324c8417c33febe1e",
+  "retrieval_index_hash": "7526edd9c3d699cd5d2fb0704a276d2157de6ea3f8968b8a9903768c0a1806c2",
+  "pricing_id": "default@v1",
+  "app_version": "0.1.0+db05b37e113b",
+  "bank_hash": "8b3ec35dd43f1346b11c80a930172698604e42c9877c16b2c854a9f910a3aa56",
+  "harness_hash": "6c223d6bfb52afcc264368a4479fb397d8cc2a37c880ff11b9f3f84370240bc3",
+  "provider": "anthropic",
+  "workers": 4,
+  "anthropic_sdk": "2.25.0",
+  "recording_id": "02edd4f5c2a249e1955279ca280cd60c"
+}

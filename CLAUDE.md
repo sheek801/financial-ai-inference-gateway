@@ -3,7 +3,8 @@
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
 
-**Status:** Milestones 1 to 3 are built. Milestone 4 has run live on dev; the holdout is still locked. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
+**Status:** Milestones 1 to 3 are built. Milestone 4 is done: the holdout ran 3 times, and `evals/published/holdout.md` holds the result. Never push the
+`holdout/v1` or `holdout-run` branches. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
 
 ## Stack
 

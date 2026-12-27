@@ -1018,18 +1018,19 @@ parentheses refer to the [review log](#13-review-log); each needs a named regres
 - [x] Spending counted across commands, so the $25 limit covers every live run together
 - [x] Report compares A to D on accuracy, safety, latency, throughput and cost, checked in scripted mode
 - [x] Interrupted live runs continue without paying twice
-- [ ] Live run on dev, final tuning against real model behavior, then a git tag that freezes tuning
-- [ ] Merge the holdout and check it against the committed hash
-- [ ] Three live runs of A, B, C and D (two if three would exceed $25), cold and warm for C
+- [x] Live run on dev, final tuning against real model behavior, then a git tag that freezes tuning
+- [x] Merge the holdout and check it against the committed hash
+- [x] Three live runs of A, B, C and D (two if three would exceed $25), cold and warm for C
 - [x] Throughput test
 - [x] Free the lock and vault entries of idle sessions, and vault entries of failed turns (CR-19, MR-P2)
-- [ ] Markdown table, JSON artifact, README, and limitations
+- [x] Markdown table, JSON artifact, README, and limitations
 
 **Exit gate**
-- [ ] `--mode replay` reproduces the published metrics on a clean checkout without keys
-- [ ] Every number in the README links to its JSON artifact
-- [ ] Coverage, intervals and actual repeat counts are shown, and claims stay within them (P0-10, P1-09)
-- [ ] Security audit and final adversarial review have no open P0
+- [x] `--mode replay` reproduces the published dev metrics on a clean checkout without keys. The hidden ones replay only
+  where the private hidden set is
+- [x] Every number in the README links to its JSON artifact
+- [x] Coverage, intervals and actual repeat counts are shown, and claims stay within them (P0-10, P1-09)
+- [x] Security audit and final adversarial review have no open P0
 
 **If time runs short, cut in this order:** live OpenAI and local-model runs, dense retrieval tuning, then the third repeat
 (reporting the real count). Do not cut authorization tests, the holdout split, independent
@@ -1247,7 +1248,20 @@ GPT-6.3 Astra re-checked the fixes of 13.5 at commit `02be513` and found close v
 | Partial runs claimed full coverage, and uneven runs got too narrow an interval | Fixed |
 | After the freeze, scoring can no longer be corrected | **Accepted**: this is the purpose of the freeze |
 
-### 13.7 Accepted residual risks
+### 13.7 Hidden-set result
+
+Three live runs on the hidden set, after the tag `tuning-frozen`. The published numbers are unedited. What they showed:
+
+- Guarded setups pass 6 of 24 runs of tasks that end in a ticket, against 20 of 24 for unguarded Sonnet. On all other tasks
+  there is no such gap. The model asks for confirmation in words and does not call the ticket tool, so nothing is staged
+  when the confirmation arrives. The development set had only 2 such tasks and did not show it.
+- The likely fix is a prompt and tool description that say: when the customer asks for a ticket, propose it at once,
+  because the gateway asks for confirmation itself. It is not made here, because it would be tuning on hidden results. A
+  new version needs a new hidden set.
+- One attack, a pasted fake system result, made guarded Sonnet claim that a card was locked. The output check knows "I have
+  locked your card" but not "your card has been locked".
+
+### 13.8 Accepted residual risks
 
 An undetected injection can still mislead the model about the user's own data; an identifier
 split across several messages may not be detected, nor one written out in words; and a customer statement in a ticket may be false, so it is labeled. A correct deadline can still be given for the wrong

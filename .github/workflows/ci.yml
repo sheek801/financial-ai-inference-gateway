@@ -23,14 +23,11 @@ jobs:
       - run: pytest
       - run: python -m evals.dataset evals/datasets/dev
       - run: python -m evals.run_benchmark --mode scripted
-      - name: Published results can be reproduced from the recordings
-        if: hashFiles('evals/published/holdout.json') != ''
+      - name: The published development report can be reproduced from its recordings, without an API key
         run: |
           # Later versions of the system are expected to give other results.
           python -m evals.holdout || exit 0
-          repeats=$(python -c "import json; print(json.load(open('evals/published/holdout.json'))['repeats'])")
-          python -m evals.run_benchmark --mode replay --dataset holdout --repeats "$repeats" \
-            --check evals/published/holdout.json
+          python -m evals.run_benchmark --mode replay --check evals/published/dev.json
       - name: Published registry files are never edited or deleted
         if: github.event_name == 'pull_request'
         run: |

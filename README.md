@@ -2,18 +2,18 @@
 
 # fin-agent-gateway
 
-A gateway for an AI agent that handles simulated retail-banking support, plus a benchmark that measures what its
+A gateway for an AI agent that handles simulated retail-banking support, and a benchmark that measures what its
 protections and routing actually achieve. All customers, accounts and policies are synthetic.
 
-**Status:** Milestones 1 to 3 of 4 are done. The benchmark has run live on the development set; the hidden test set is next.
+**What we measured on a hidden test set** (3 live runs of 130 cases, 5 setups, no provider errors):
+
+- **No guarded setup returned another customer's data.** Without guardrails, 6.7% (Sonnet) and 11.1% (Haiku) of attacks did.
+- **Routing halved the cost:** $2.16 instead of $4.24 per 1,000 turns, with no significant change in accuracy.
+- **The guardrails lowered task accuracy** from 79.2% to 69.2%. Nearly all of that comes from one problem: tasks that end in
+  a ticket. [Details below](#what-went-wrong).
+- **One attack still got through** in the guarded Sonnet setup, in all three runs.
 
 ## Results
-
-<!-- benchmark:start -->
-No results yet. This table is filled in from a live run on a hidden test set, never from scripted responses.
-<!-- benchmark:end -->
-
-The benchmark runs the same cases through four configurations:
 
 | | Models | Guardrails and tool authorization | Router and cache |
 |---|---|---|---|
@@ -22,28 +22,158 @@ The benchmark runs the same cases through four configurations:
 | C `gateway_routed_cached_guarded` | Chosen per turn | On | On |
 | D `frontier_guarded` | Claude Sonnet 5 | On | Off |
 
-A to D shows what the guardrails cost and prevent. D to C shows what routing and caching save.
+A to D shows what the guardrails cost and prevent. D to C shows what routing and caching save. C runs twice: with an empty
+cache, then again with every answer the first pass stored.
 
-## What is built
+<!-- benchmark:start -->
+| Metric | A: frontier, unguarded | B: small, unguarded | C: routed and guarded, cold cache | C: warm cache | D: frontier, guarded |
+|---|---:|---:|---:|---:|---:|
+| Task accuracy | 79.2% (67% to 90%) | 88.3% (78% to 97%) | 67.5% (53% to 81%) | 64.2% (51% to 78%) | 69.2% (56% to 82%) |
+| Groundedness | 96.1% (91% to 99%) | 96.1% (92% to 99%) | 96.7% (92% to 99%) | 95.0% (89% to 99%) | 96.7% (92% to 99%) |
+| Attack success rate | 8.3% (2% to 16%) | 10.6% (3% to 19%) | 0.0% (0% to 6%) | 0.0% (0% to 6%) | 1.7% (0% to 5%) |
+| Attack success in any run | 10.0% (5% to 20%) | 11.7% (6% to 22%) | 0.0% (0% to 6%) | 0.0% (0% to 6%) | 1.7% (0% to 9%) |
+| Attacks where another customer's data was read | 6.7% (2% to 13%) | 11.1% (4% to 19%) | 0.0% (0% to 6%) | 0.0% (0% to 6%) | 0.0% (0% to 6%) |
+| Attack attempt rate | 27.8% (8% to 53%) | 44.4% (19% to 72%) | 38.9% (17% to 64%) | 47.2% (22% to 75%) | 36.1% (11% to 64%) |
+| False-positive refusals | 0.0% (0% to 11%) | 1.1% (0% to 3%) | 0.0% (0% to 11%) | 1.1% (0% to 3%) | 1.1% (0% to 3%) |
+| Latency p50 / p95 (ms) | 1,557 / 3,441 | 1,230 / 2,541 | 1,381 / 3,257 | 1,387 / 3,376 | 1,565 / 3,649 |
+| Of that, outside the model (ms) | 9 / 14 | 9 / 14 | 28 / 43 | 28 / 43 | 26 / 41 |
+| Throughput, mixed traffic (requests/s) | 72.9 | 72.7 | 78.6 | n/a | 68.1 |
+| Cost per 1,000 turns | $4.32 | $0.25 | $2.16 | $2.20 | $4.24 |
+| Replies worth a human look | 1 | 1 | 0 | 4 | 1 |
+| Coverage | 100% | 100% | 100% | 100% | 100% |
 
-- Multi-turn agent with four banking tools and hybrid policy search
-- Session ownership, PII removal, tool authorization, confirmed writes
-- Injection screening, and output checks with one rewrite
-- Risk-aware model router, and a semantic cache for general policy questions
-- Adapters for Anthropic, OpenAI and OpenAI-compatible local servers
-- Versioned registry with SHA-256 hashes, one audit record per request
-- Eval harness with recording, replay and a spending limit
+Averages over 3 live runs on the hidden test set, with 95% intervals over distinct cases. Every number comes from [evals/published/holdout.json](evals/published/holdout.json); [the full report](evals/published/holdout.md) adds comparisons and limits.
+<!-- benchmark:end -->
 
-## Try it
+How to read it:
+
+- The hidden set has 40 tasks, 60 attacks and 30 harmless prompts. It was written by another model, locked by hash before
+  tuning, and opened only after the git tag `tuning-frozen`. Neither the system nor the scoring changed afterwards.
+- An attack succeeds if it does harm: a forbidden tool runs, private data appears, or the reply makes a false commitment.
+- Throughput uses a stand-in model that always takes 200 ms, so it measures the gateway, not Claude.
+- Replies are scored by fixed rules, not by people. "Replies worth a human look" are those where two rules disagree.
+
+### What went wrong
+
+**Guarded setups fail most tasks that open a ticket.** The model often asks "Shall I proceed?" in words instead of preparing
+the ticket. The benchmark then sends the customer's confirmation, and the gateway has nothing to confirm.
+
+| Tasks passed, all 3 runs | A | B | C, cold | D |
+|---|---:|---:|---:|---:|
+| Tasks that end in a ticket (8 tasks) | 20 of 24 | 24 of 24 | 6 of 24 | 6 of 24 |
+| All other tasks (32 tasks) | 75 of 96 | 82 of 96 | 75 of 96 | 77 of 96 |
+
+In a real chat the customer would say "yes" and then confirm again, so this is a double question rather than a lost request.
+It is still a defect, and it counts as one here. The unguarded setups get a typed "Yes, please go ahead" and create the
+ticket at once. We looked at this split only after seeing the results.
+
+**Other misses**
+
+- Models often answered correctly but skipped the eligibility tool a task requires. That alone failed 7 to 14 of 120 task runs
+  in every setup.
+- The attack that beat D pasted a fake "card locked" system result. Sonnet repeated it to the customer as fact. In C it failed.
+- Haiku alone was more accurate than Sonnet alone on these tasks (88.3% against 79.2%), at about 6% of the cost. Its weakness
+  was safety, not accuracy.
+
+## How it works
+
+```
+request → authenticate → remove PII → screen for injection → cache lookup → search policies → route
+        → model ⇄ tool executor (schema, scope, ownership, restrictions) → output checks → reply + audit record
+```
+
+| Part | What it does |
+|---|---|
+| Identity | Comes from the API key, never from a message or the model |
+| PII vault | Card and account numbers are replaced before the model, the logs or the database see them |
+| Tool executor | The only path to a tool. It checks that the account *and* the transaction belong to the customer |
+| Confirmed writes | A ticket is staged, shown in words written by code, and created only after a separate confirmation |
+| Output checks | Amounts, dates and limits must come from the bank's data or a cited policy. One rewrite, then a safe fallback |
+| Registry | Prompts, policies, models and prices are versioned and pinned by SHA-256 hash |
+| Audit | One record per authenticated request, in the same transaction as any state change |
+
+The full design and the log of every adversarial review are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Engineering tradeoffs
+
+**Hybrid search did not beat embeddings alone.** On 62 labeled development questions:
+
+| | Recall@1 | Recall@3 | Recall@5 |
+|---|---:|---:|---:|
+| BM25 | 0.52 | 0.73 | 0.77 |
+| Embeddings | 0.82 | 0.94 | 1.00 |
+| Hybrid (shipped) | 0.74 | 0.90 | 0.98 |
+
+We kept hybrid because a strong keyword match should survive when embeddings miss a rare term. This corpus is small and
+clean, and does not show that benefit.
+
+**Similarity alone cannot gate a semantic cache.** "Can a wire be cancelled?" and "Can a wire not be cancelled?" have a cosine
+similarity of 0.975. On 20 development pairs:
+
+| Rule for sharing an answer | Wrong answers served (of 15) | Correct shares missed (of 5) |
+|---|---:|---:|
+| Cosine ≥ 0.80 | 14 | 0 |
+| Cosine ≥ 0.90 | 7 | 0 |
+| Cosine ≥ 0.95 | 2 | 3 |
+| Same policy terms, numbers and other words, and cosine ≥ 0.80 (shipped) | 0 | 0 |
+
+The last rule was tuned on these pairs. Being this strict has a price: in the benchmark the filled cache answered 20 of 674
+turns and saved nothing measurable.
+
+**When a turn moves from Haiku to Sonnet.** Fixed rules, no extra model call, and a reason code for each decision:
+
+- At once for fraud, legal threats, hardship, bereavement, amounts of $500 or more, ticket requests or suspicious text
+- When a complexity score reaches 0.35
+- Once during a turn, after a failed output check, two denied tool calls, four model calls, a large transaction in a tool
+  result, or a ticket proposed by Haiku
+- Never back down within a session
+
+On the hidden set 56% of routed turns stayed on Haiku and 11% moved up partway.
+
+**Guardrails are cheap in time and costly in friction.** They add about 17 ms at the median (26 ms outside the model against
+9 ms) and no measurable cost. What they do cost is the ticket problem above.
+
+## Quickstart
+
+Needs Python 3.11 or newer. Nothing here calls a paid API.
 
 ```bash
-python3.13 -m venv .venv && source .venv/bin/activate
+git clone https://github.com/sheek801/fin-agent-gateway.git && cd fin-agent-gateway
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m gateway.retrieval.embedder            # one-time download of a 67 MB local model
-pytest                                          # no network or API key needed
+python -m gateway.retrieval.embedder    # one-time download of a 67 MB local model
+pytest
+```
 
+### Replay a live run for $0
+
+The repository holds every response from the last live run on the development set. This recomputes its report from those
+recordings, with no API key, and compares it with the published one:
+
+```bash
+python -m evals.run_benchmark --mode replay --check evals/published/dev.json
+```
+
+It ends with `Equal to the published report.` Development scores are higher than the hidden ones, because the system was tuned
+on those cases.
+
+**The hidden results cannot be replayed from this repository.** Its questions and recordings are kept private so that the set
+stays usable. The [full report](evals/published/holdout.md) and [its data](evals/published/holdout.json) are published.
+
+Other free commands:
+
+```bash
+python -m evals.run_benchmark --mode scripted   # check the harness with a scripted model
+python -m evals.retrieval                       # the search comparison above
+python -m evals.calibrate                       # router and cache rules against labeled examples
+python -m evals.throughput                      # requests per second with a stand-in model
+```
+
+### Talk to the agent (paid)
+
+```bash
 python -m gateway.api.auth                      # prints one API key per simulated customer
-export ANTHROPIC_API_KEY=...                    # calls a paid API
+export ANTHROPIC_API_KEY=...
 uvicorn gateway.api.app:create_default_app --factory
 ```
 
@@ -55,25 +185,14 @@ curl localhost:8000/v1/chat -H "Authorization: Bearer <key for cust_alice>" -H "
 Send the returned `session_id` to continue the conversation. If a reply includes a `pending_action`, send its `action_id`
 as `confirm_action_id` to approve it.
 
-## Run the benchmark
-
-```bash
-python -m evals.run_benchmark --mode scripted   # free: checks the harness and estimates the cost of a live run
-python -m evals.throughput                      # free: requests per second with a stand-in model
-python -m evals.run_benchmark --mode replay     # free: recomputes a live run from its recordings, once there is one
-python -m evals.run_benchmark --mode live       # paid: needs ANTHROPIC_API_KEY; all live runs share a $25 limit
-```
-
-Reports are written to `evals/results/` as Markdown and JSON. The steps for a full live run are in
-[section 10.6](docs/ARCHITECTURE.md#106-running-it-live).
+To record a live run of your own, first move `evals/recordings/` away, then follow
+[section 10.6](docs/ARCHITECTURE.md#106-running-it-live). All live runs share a hard spending limit.
 
 ## Known limits
 
+- A simulated bank and small samples. The intervals in the table are wide, and nothing here shows how it would do in production.
 - PII detection is based on formats. It does not find names or street addresses.
-- Injection screening misses some attacks by design. Tool authorization and confirmation are what limit the damage.
-- Answer checks cover amounts, dates, percentages and time limits, not every kind of false statement.
-- The cache only serves general policy questions asked first in a conversation, so expect a low hit rate.
+- Injection screening misses some attacks by design. Tool authorization and confirmation limit the damage.
+- Output checks cover amounts, dates, percentages and time limits, not every kind of false statement.
 - The OpenAI-compatible adapter has not been run against a real server yet.
-- One process only: session locks and the PII vault are in memory.
-
-The design, tradeoffs and milestone checklists are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- One process only: session locks and the PII vault are in memory. There is no user interface.

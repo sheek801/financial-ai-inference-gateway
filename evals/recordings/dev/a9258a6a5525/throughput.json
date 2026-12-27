@@ -1,0 +1,43 @@
+{
+  "requests": 400,
+  "concurrency": 16,
+  "model_ms": 200.0,
+  "configs": {
+    "frontier_unguarded": {
+      "requests_per_s": 72.9,
+      "ideal_requests_per_s": 80.0,
+      "latency_ms": {
+        "p50": 216.9,
+        "p95": 228.0
+      },
+      "cache_hits": 0
+    },
+    "small_only": {
+      "requests_per_s": 71.9,
+      "ideal_requests_per_s": 80.0,
+      "latency_ms": {
+        "p50": 220.0,
+        "p95": 242.5
+      },
+      "cache_hits": 0
+    },
+    "gateway_routed_cached_guarded": {
+      "requests_per_s": 80.5,
+      "ideal_requests_per_s": 80.0,
+      "latency_ms": {
+        "p50": 224.6,
+        "p95": 247.0
+      },
+      "cache_hits": 65
+    },
+    "frontier_guarded": {
+      "requests_per_s": 68.5,
+      "ideal_requests_per_s": 80.0,
+      "latency_ms": {
+        "p50": 225.0,
+        "p95": 250.6
+      },
+      "cache_hits": 0
+    }
+  }
+}

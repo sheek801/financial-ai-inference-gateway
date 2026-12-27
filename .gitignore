@@ -27,3 +27,12 @@ evals/results/
 # Local embedding model
 .models/
 *.lock
+
+# The hidden test set stays private
+evals/datasets/holdout/
+evals/recordings/holdout/
+
+# Local spending and older recordings
+evals/recordings/spending.jsonl
+evals/recordings/archive/
+evals/recordings/dev-trial/
