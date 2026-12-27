@@ -5,6 +5,7 @@ pass off old answers as the work of a new version.
 """
 
 import json
+import uuid
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 from evals import holdout
 from evals.agents import World
 from evals.dataset import ROOT
+from gateway.governance.hashing import sha256_json
 from gateway.settings import app_version
 
 
@@ -32,8 +34,19 @@ def system(world: World, dataset_hash: str) -> dict[str, Any]:
         "retrieval_index_hash": release.retrieval_index_hash,
         "pricing_id": release.prices.pricing_id,
         "app_version": app_version(),
+        "bank_hash": _bank_hash(world),
         "harness_hash": holdout.harness_hash(ROOT),
     }
+
+
+def _bank_hash(world: World) -> str:
+    bank = world.bank
+    people = [
+        [p.principal_id, p.role.value, sorted(p.account_refs), sorted(p.scopes)]
+        for _, p in sorted(bank.principals.items())
+    ]
+    records = [repr(row) for table in (bank.accounts, bank.transactions) for _, row in sorted(table.items())]
+    return sha256_json([bank.as_of.isoformat(), people, records])
 
 
 def verify(directory: Path, current: dict[str, Any], *, live: dict[str, Any] | None) -> dict[str, Any]:
@@ -46,7 +59,9 @@ def verify(directory: Path, current: dict[str, Any], *, live: dict[str, Any] | N
         if live is None:
             return current
         directory.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(current | live, indent=2) + "\n")
+        # The ID links payments in the ledger to this set of recordings, and not to one that was moved away.
+        saved_id = {"recording_id": uuid.uuid4().hex}
+        path.write_text(json.dumps(current | live | saved_id, indent=2) + "\n")
     saved: dict[str, Any] = json.loads(path.read_text())
     expected = current | (live or {})
     if changed := sorted(name for name, value in expected.items() if saved.get(name) != value):

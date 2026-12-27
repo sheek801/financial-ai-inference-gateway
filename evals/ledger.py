@@ -29,6 +29,12 @@ class LedgerDamaged(RuntimeError):
     """What was spent is no longer known, so nothing more may be."""
 
 
+def check_limit(usd: Decimal) -> Decimal:
+    if not usd.is_finite() or not 0 <= usd <= LIMIT_USD:
+        raise ValueError(f"the limit must be between $0 and the project's ${LIMIT_USD}")
+    return usd
+
+
 def _marker(path: Path) -> Path | None:
     """A line count kept inside .git, which shows if the ledger itself was deleted or shortened."""
     if not path.is_relative_to(ROOT):
@@ -58,10 +64,13 @@ class Budget:
         marker: Path | None = None,
         now: Callable[[], float] = time.time,
     ) -> None:
+        if max_usd is not None:
+            check_limit(max_usd)  # before anything is written
         self._path, self._now = path, now
         self._marker = marker or (_marker(path) if path else None)
         self._reserved: dict[int, Decimal] = {}
         self._settled: dict[int, Decimal] = {}
+        self._labels: dict[int, str] = {}  # which recorded call each payment was for
         self._breached = False
         self._lock = threading.Lock()
         self._lines = 0
@@ -125,18 +134,26 @@ class Budget:
             if call != len(self._reserved) + 1:
                 raise ValueError("call")
             self._reserved[call] = usd("reserve")
+            self._labels[call] = str(entry.get("for", ""))
         else:
             if call not in self._reserved or call in self._settled:
                 raise ValueError("call")
             self._settled[call] = usd("settle")
+            self._breached |= self._settled[call] > self._reserved[call]
         return limit
+
+    def paid_for(self, label: str) -> Decimal:
+        """What earlier attempts at this call cost, or may have cost."""
+        with self._lock:
+            calls = [c for c, name in self._labels.items() if name == label]
+            return sum((self._settled.get(c, self._reserved[c]) for c in calls), start=Decimal(0))
 
     @property
     def spent(self) -> Decimal:
         """Settled calls at their real cost, unsettled ones at their worst case."""
         return sum((self._settled.get(c, r) for c, r in self._reserved.items()), start=Decimal(0))
 
-    def reserve(self, amount: Decimal) -> int:
+    def reserve(self, amount: Decimal, label: str = "") -> int:
         with self._lock:
             if self._breached:
                 raise BudgetExceeded(
@@ -145,8 +162,9 @@ class Budget:
             if self.spent + amount > self.max_usd:
                 raise BudgetExceeded(f"stopping before ${self.max_usd} is exceeded")
             call = len(self._reserved) + 1
-            self._write({"call": call, "reserve": str(amount), "at": self._now()}, durable=True)
-            self._reserved[call] = amount
+            entry = {"call": call, "reserve": str(amount), "at": self._now(), "for": label}
+            self._write(entry, durable=True)
+            self._reserved[call], self._labels[call] = amount, label
             return call
 
     def settle(self, call: int, actual: Decimal) -> None:
@@ -156,9 +174,7 @@ class Budget:
             self._write({"call": call, "settle": str(actual), "at": self._now()})
 
     def raise_limit(self, usd: Decimal) -> None:
-        if not usd <= LIMIT_USD:
-            raise ValueError(f"the project's limit is ${LIMIT_USD}")
-        self.max_usd = usd
+        self.max_usd = check_limit(usd)
         self._write({"limit": str(usd)}, durable=True)
 
     def _write(self, entry: dict[str, object], *, durable: bool = False) -> None:

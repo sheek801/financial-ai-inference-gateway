@@ -14,7 +14,7 @@ from gateway.guardrails.normalize import plain
 
 _UNIT = r"(?:[$€£]|usd|eur|gbp|dollars?|euros?|pounds?)"
 _SPACED_THOUSANDS = re.compile(
-    rf"(?:{_UNIT} ?\d{{1,3}}(?: \d{{3}})+|\b\d{{1,3}}(?: \d{{3}})+ ?{_UNIT})(?!\d)"
+    rf"(?:{_UNIT} ?\d{{1,3}}(?: \d{{3}})+|\b\d{{1,3}}(?: \d{{3}})+(?:\.\d\d)? ?{_UNIT})(?!\d)"
 )
 
 

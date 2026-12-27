@@ -38,7 +38,12 @@ class RunStopped(RuntimeError):
     """Another case hit a problem that ends the run, so this one must not make any more calls."""
 
 
-FATAL = (ReplayMismatch, BudgetExceeded, ProviderUnusable, RunStopped)
+class HarnessFailure(RuntimeError):
+    """The harness itself failed, for example because the disk is full. The gateway would turn this into an
+    ordinary error, and the run would go on spending without recording anything."""
+
+
+FATAL = (ReplayMismatch, BudgetExceeded, ProviderUnusable, HarnessFailure, RunStopped)
 
 
 def request_digest(request: LLMRequest) -> str:
@@ -60,7 +65,7 @@ class RecordingStore:
                 self._calls[call.key] = call
         self._timing_path = path.with_suffix(".turns.jsonl")
         self._sessions_path = path.with_suffix(".sessions.jsonl")
-        self._timings: dict[tuple[str, int], float] = {}
+        self._timings: dict[tuple[str, int], float | None] = {}
         if self._timing_path.exists():
             for line in jsonl.read(self._timing_path):
                 timing = TurnTiming.model_validate_json(line)
@@ -80,7 +85,7 @@ class RecordingStore:
     def overhead(self, case_id: str, turn_index: int) -> float | None:
         return self._timings.get((case_id, turn_index))
 
-    def add_overhead(self, case_id: str, turn_index: int, overhead_ms: float) -> None:
+    def add_overhead(self, case_id: str, turn_index: int, overhead_ms: float | None) -> None:
         timing = TurnTiming(case_id=case_id, turn_index=turn_index, overhead_ms=overhead_ms)
         with self._lock:
             self._timings[case_id, turn_index] = overhead_ms
@@ -90,8 +95,8 @@ class RecordingStore:
         with self._lock:
             if call.key in self._calls:
                 raise ValueError(f"already recorded: {call.key}")
-            self._calls[call.key] = call
             jsonl.append(self.path, call.model_dump_json())
+            self._calls[call.key] = call  # only once it is saved
 
     def get(self, key: RecordingKey) -> RecordedCall:
         if key not in self._calls:
@@ -203,6 +208,10 @@ class CaseProvider:
             self.fatal = error
             self._source.stop(error)
             raise
+        except Exception as error:
+            self.fatal = HarnessFailure(f"the harness failed: {type(error).__name__}: {error}")
+            self._source.stop(self.fatal)
+            raise self.fatal from error
         finally:
             self.turns[-1].waited_ms += (time.perf_counter() - started) * 1000
         self.turns[-1].model_ms += recorded.latency_ms
@@ -304,13 +313,21 @@ class LiveSource(Source):
         budget: Budget,
         prices: PriceBook,
         gap: PromptCacheGap | None = None,
+        recording_id: str = "",
     ) -> None:
         self._gap = gap or PromptCacheGap()
+        self._recording_id = recording_id
+        self._admission = threading.Lock()
+        self._called: set[tuple[str, int]] = set()  # turns with a call from this command
         self.name = provider.name
         self._provider, self._store, self._budget, self._prices = provider, store, budget, prices
         self._reused: set[tuple[str, int]] = set()  # turns with a call from an earlier command
         self._started = False
         self._start_lock = threading.Lock()
+
+    def stop(self, error: Exception) -> None:
+        with self._admission:  # once this returns, no new call can be paid for
+            super().stop(error)
 
     def fetch(self, key: RecordingKey, request: LLMRequest, timeout_s: float) -> RecordedCall:
         if key in self._store:
@@ -325,25 +342,39 @@ class LiveSource(Source):
                     self._store.begin_session(time.time())
                     self._started = True
             recorded = self._call(key, request, timeout_s)
-            if recorded.error not in _BUSY or wait_s is None:
-                break
-            time.sleep(wait_s)
-        self._store.add(recorded)
-        return recorded
+            if recorded.error not in _BUSY:
+                self._called.add((key.case_id, key.turn_index))
+                self._store.add(recorded)
+                return recorded
+            if wait_s is not None:
+                time.sleep(wait_s)
+        # Not recorded: it says nothing about the system, and the run can be resumed later.
+        raise ProviderUnusable(
+            f"the provider stayed busy ({recorded.error}). Run the same command again later"
+        )
 
     def overhead(self, case_id: str, turn_index: int, measured_ms: float) -> float | None:
-        saved = self._store.overhead(case_id, turn_index)
-        if saved is None and (case_id, turn_index) not in self._reused:
-            self._store.add_overhead(case_id, turn_index, measured_ms)
-            return measured_ms
-        return saved  # a time measured now would not belong to the recorded answer
+        turn = (case_id, turn_index)
+        if turn in self._reused and turn not in self._called:
+            return self._store.overhead(case_id, turn_index)
+        # A time measured now belongs to the answer only if this command made every call of the turn.
+        overhead = None if turn in self._reused else measured_ms
+        self._store.add_overhead(case_id, turn_index, overhead)
+        return overhead
 
     def _call(self, key: RecordingKey, request: LLMRequest, timeout_s: float) -> RecordedCall:
         digest = request_digest(request)
         # A token is at least one byte, so this is never too low. The margin covers the API's own tool prompt.
         tokens = len(json.dumps(request.model_dump(mode="json")).encode()) + 1000
         reserved = self._prices.worst_case(request.model, tokens, request.max_output_tokens)
-        entry = self._budget.reserve(reserved)
+        label = f"{self._recording_id}/{key.config_name}/{key.repetition}/{key.case_id}/{key.turn_index}"
+        label += f"/{key.call_index}"
+        # Paid for by a command that died before it could save the answer. It must not vanish from the report.
+        lost = self._budget.paid_for(label) if self._recording_id else Decimal(0)
+        with self._admission:
+            if self.failure:
+                raise RunStopped(str(self.failure))
+            entry = self._budget.reserve(reserved, label)
         response, error = None, None
         cost: Decimal | None = None  # unknown until the provider says
         started = time.perf_counter()
@@ -369,7 +400,7 @@ class LiveSource(Source):
             response=response,
             error=error,
             latency_ms=latency_ms,
-            unresolved_usd=reserved if cost is None else None,
+            unresolved_usd=((reserved if cost is None else Decimal(0)) + lost) or None,
         )
 
 

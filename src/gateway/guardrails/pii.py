@@ -53,6 +53,11 @@ _SEPARATOR = r"(?:[\s.\-_/|*+~=:\\]|,(?=\d)|[^\x00-\x7f\w])"
 _DIGIT_RUN = re.compile(rf"\d+(?:{_SEPARATOR}{{1,3}}\d+)*")
 # Digits split by any punctuation at all. Only recognizable shapes count here, so that lists stay readable.
 _LOOSE_RUN = re.compile(r"\d+(?:[^A-Za-z0-9]{1,5}\d+)+")
+# "Checks #1234; #1235", "amounts in USD: 1000 & 1200". A bare "4000; 5551; 2360" is still hidden.
+_LIST_CONTEXT = re.compile(
+    r"\b(?:che(?:ck|que)s?|amounts?|usd|dollars?|payments?|charges?|invoices?|deposits?|withdrawals?)\b[^.!?]{0,30}$",
+    re.I,
+)
 _YEAR = re.compile(r"(?:19|20)\d\d")
 _CURRENCY = re.compile(r"\s?(?:dollars?|usd|bucks)\b", re.I)
 _SSN_CONTEXT = re.compile(r"\b(?:ssn|social)\b", re.I)
@@ -128,13 +133,18 @@ def _loose(run: re.Match[str]) -> Iterator[tuple[list[_Group], PiiKind]]:
         _Group(g[0], run.start() + g.start(), run.start() + g.end()) for g in re.finditer(r"\d+", run[0])
     ]
     between = re.findall(r"(?<=\d)[^0-9]+(?=\d)", run[0])
+    before = run.string[max(0, run.start() - 60) : run.start()]
+    is_list = all(re.search(r"[;&#]", gap) and " " in gap for gap in between) and not (
+        _ACCOUNT_CONTEXT.search(before)
+    )
+    is_list &= bool(_LIST_CONTEXT.search(before) or _CURRENCY.match(run.string, run.end()))
     free = [True] * len(groups)
     for priority, first, count, kind in sorted(_shapes(groups, account=False, ssn=False)):
         part = groups[first : first + count]
         if count == 1 or not all(free[first : first + count]):
             continue
         same = len(set(between[first : first + count - 1])) == 1 and "," not in between[first]
-        if priority == 0 or (same and not all(_YEAR.fullmatch(g.digits) for g in part)):
+        if priority == 0 or (same and not is_list and not all(_YEAR.fullmatch(g.digits) for g in part)):
             free[first : first + count] = [False] * count
             yield part, kind
     digits = "".join(g.digits for g in groups)

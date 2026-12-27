@@ -5,7 +5,7 @@
 A gateway for an AI agent that handles simulated retail-banking support, plus a benchmark that measures what its
 protections and routing actually achieve. All customers, accounts and policies are synthetic.
 
-**Status:** Milestones 1 to 3 of 4 are done, and the benchmark is ready to run. No live model has been used so far.
+**Status:** Milestones 1 to 3 of 4 are done. The benchmark has run live on the development set; the hidden test set is next.
 
 ## Results
 

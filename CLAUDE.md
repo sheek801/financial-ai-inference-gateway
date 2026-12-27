@@ -3,7 +3,7 @@
 A gateway and evaluation platform for an AI agent that handles simulated retail-banking operations.
 All customers, accounts, transactions and policies are synthetic. Never add real customer data.
 
-**Status:** Milestones 1 to 3 are built. Milestone 4 is ready for its first live run. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
+**Status:** Milestones 1 to 3 are built. Milestone 4 has run live on dev; the holdout is still locked. `docs/ARCHITECTURE.md` holds the design and the milestone checklists.
 
 ## Stack
 

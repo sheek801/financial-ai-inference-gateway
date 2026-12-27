@@ -17,7 +17,7 @@ _WORD = re.compile(r"[a-z0-9]+(?:'[a-z]+)*")
 
 
 # Facets whose values exclude each other. A question that names two of them is about one, or about both.
-_ALTERNATIVES = {"status", "card", "place", "account"}
+_ALTERNATIVES = {"status", "card", "place", "account", "speed"}
 
 
 def _word_list(text: str) -> list[str]:
@@ -93,7 +93,6 @@ class QuestionReader:
         return any(
             len(set(values) - {"card"}) > 1 and (facet in _ALTERNATIVES or len(set(values)) < len(values))
             for facet, values in terms.items()
-            if facet != "asks"
         )
 
     def signature(self, question: str) -> Signature:

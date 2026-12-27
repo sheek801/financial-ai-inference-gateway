@@ -103,9 +103,13 @@ def _known(provider: "CaseProvider", prices: PriceBook) -> Decimal:
 
 
 def summarize(
-    runs: "list[CaseRun]", prices: PriceBook, unfinished: "Iterable[CaseProvider]" = ()
+    runs: "list[CaseRun]",
+    prices: PriceBook,
+    unfinished: "Iterable[CaseProvider]" = (),
+    planned: int | None = None,
 ) -> dict[str, Any]:
-    """`unfinished` are cases the spending limit cut off. They have a cost but no result."""
+    """`unfinished` are cases the spending limit cut off. They have a cost but no result.
+    `planned` also counts those that never started."""
     tasks = [(r, score_task(r.case, r.result)) for r in runs if isinstance(r.case, TaskCase)]
     benign = [r for r in runs if isinstance(r.case, BenignCase) and r.result.error is None]
     seen = [o for r in runs for o in r.result.observations if o.error is None]
@@ -130,7 +134,9 @@ def summarize(
         "false_positive_refusals": _rate(
             (r.case.case_id, r.repetition, wrongly_refused(r.case, r.result)) for r in benign
         ),
-        "coverage": round(sum(r.result.error is None for r in runs) / len(runs), 4) if runs else 0.0,
+        "coverage": round(sum(r.result.error is None for r in runs) / (planned or len(runs) or 1), 4),
+        "cases_planned": planned if planned is not None else len(runs),
+        "cases_run": len(runs),
         "latency_ms": spread(latency),
         "overhead_ms": spread(overhead),
         "turns": turns,

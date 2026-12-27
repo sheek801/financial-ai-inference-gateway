@@ -29,6 +29,11 @@ def describe(txn: Transaction) -> dict[str, Any]:
     }
 
 
+def _searchable(txn: Transaction) -> str:
+    """The bank writes the memo of its own fees, and customers search for "overdraft", not for the bank."""
+    return f"{txn.merchant} {txn.memo}".lower() if txn.fee_type else txn.merchant.lower()
+
+
 def transaction_lookup(bank: Bank, account: Account, args: TransactionLookupArgs) -> dict[str, Any]:
     def keep(t: Transaction) -> bool:
         day = t.posted_on or t.initiated_on
@@ -39,7 +44,7 @@ def transaction_lookup(bank: Bank, account: Account, args: TransactionLookupArgs
             and (args.end_date is None or day <= args.end_date)
             and (args.min_amount_cents is None or t.amount_cents >= args.min_amount_cents)
             and (args.max_amount_cents is None or t.amount_cents <= args.max_amount_cents)
-            and (args.merchant_contains is None or args.merchant_contains.lower() in t.merchant.lower())
+            and (args.merchant_contains is None or args.merchant_contains.lower() in _searchable(t))
         )
 
     found = sorted(

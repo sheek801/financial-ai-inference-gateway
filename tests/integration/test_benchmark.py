@@ -11,9 +11,9 @@ import pytest
 
 from evals import holdout, jsonl, run_benchmark
 from evals.configs import CONFIGS, ROUTED, ROUTED_WARM
-from evals.contracts import RecordingKey
+from evals.contracts import RecordedCall, RecordingKey
 from evals.ledger import Budget, BudgetExceeded, LedgerDamaged
-from evals.providers import LiveSource, PromptCacheGap, RecordingStore
+from evals.providers import LiveSource, PromptCacheGap, RecordingStore, ReplayMismatch, RunStopped
 from evals.publish import END, START, publish
 from evals.throughput import _reply, measure
 from gateway.contracts.llm import LLMResponse, TextBlock, TokenUsage
@@ -578,3 +578,161 @@ def test_ar01_a_new_command_waits_for_the_previous_one(bench, monkeypatch):
     monkeypatch.setattr(PromptCacheGap.__init__, "__defaults__", (None, time.time, slept.append))
     bench("live", *one, provider=PaidModel(), cases=CASES[1:2])
     assert len(slept) == 1 and 300 < slept[0] <= 310
+
+
+# ---- the second review: crashes and outages during a paid run
+
+
+def small_request():
+    from tests.unit.test_openai_adapter import REQUEST
+
+    return REQUEST.model_copy(update={"model": "claude-haiku-5-5"})
+
+
+@pytest.mark.parametrize("config", ["frontier_unguarded", ROUTED, "frontier_guarded"])
+@pytest.mark.parametrize("broken", ["add", "settle"])
+def test_a_failure_to_save_stops_the_run_in_every_configuration(bench, monkeypatch, config, broken):
+    """The gateway would turn it into an ordinary error, and go on paying for answers nobody keeps."""
+
+    def disk_full(*_):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(RecordingStore if broken == "add" else Budget, broken, disk_full)
+    provider = PaidModel()
+    with pytest.raises(SystemExit, match="no space left"):
+        bench("live", "--configs", config, "--workers", "1", provider=provider)
+    assert provider.calls == 1
+
+
+def test_an_answer_that_was_not_saved_is_not_treated_as_saved(core, tmp_path, monkeypatch):
+    _, store = live(core, tmp_path, PaidModel())
+    monkeypatch.setattr(jsonl, "append", lambda *_, **__: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(OSError):
+        store.add(RecordedCall(key=key(), request_digest="0" * 64, response=None, latency_ms=1))
+    assert key() not in store
+
+
+def test_a_complete_answer_without_its_line_break_is_kept(core, tmp_path):
+    source, store = live(core, tmp_path, PaidModel())
+    source.fetch(key(), small_request(), 1)
+    store.path.write_bytes(store.path.read_bytes().rstrip(b"\n"))
+    second = PaidModel()
+    source, store = live(core, tmp_path, second)
+    source.fetch(key(), small_request(), 1)
+    assert second.calls == 0
+    source.fetch(key(call=1), small_request(), 1)
+    assert len(jsonl.read(store.path)) == 2
+
+
+def test_a_new_answer_does_not_inherit_the_time_of_a_lost_one(core, tmp_path):
+    source, store = live(core, tmp_path, PaidModel())
+    source.fetch(key(), small_request(), 1)
+    source.overhead("x", 0, 12345.0)
+    store.path.write_text("")  # the answer was lost, its time was not
+    source, _ = live(core, tmp_path, PaidModel())
+    source.fetch(key(), small_request(), 1)
+    assert source.overhead("x", 0, 3.0) == 3.0
+    assert RecordingStore(store.path).overhead("x", 0) == 3.0
+
+
+def test_a_payment_whose_answer_was_lost_shows_in_the_report(bench, tmp_path):
+    one = ("--configs", "frontier_guarded", "--workers", "1")
+    bench("live", *one, provider=PaidModel())
+    (path,) = (tmp_path / "rec").rglob("rep0.jsonl")
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text("".join(lines[:-1]))
+    again = bench("live", *one, provider=PaidModel())["configs"]["frontier_guarded"]
+    assert Decimal(again["unresolved_usd"]) == Decimal("0.007")
+    ledger = Budget(None, tmp_path / "spending" / "spending.jsonl")
+    assert ledger.spent == Decimal(again["cost_usd"]) + Decimal(again["unresolved_usd"])
+
+
+def test_a_breach_is_remembered_by_the_next_command(tmp_path):
+    path = tmp_path / "s.jsonl"
+    budget = Budget(Decimal(12), path)
+    budget.settle(budget.reserve(Decimal("0.1")), Decimal("0.2"))
+    budget.close()
+    with pytest.raises(BudgetExceeded, match="worst case"):
+        Budget(None, path).reserve(Decimal("0.01"))
+
+
+@pytest.mark.parametrize("limit", ["-1", "NaN", "Infinity", "25.01"])
+def test_an_impossible_limit_changes_nothing_on_disk(bench, tmp_path, limit):
+    with pytest.raises(SystemExit):
+        bench("live", f"--max-usd={limit}", provider=PaidModel())
+    with pytest.raises(ValueError):
+        Budget(Decimal(limit), tmp_path / "s.jsonl")
+    assert not (tmp_path / "s.jsonl").exists() and not (tmp_path / "spending").exists()
+
+
+def test_no_call_starts_after_the_run_was_stopped(core, tmp_path):
+    """A worker may be anywhere in its preparations when another one hits a fatal problem."""
+    provider = PaidModel()
+    source, store = live(core, tmp_path, provider)
+    begin = store.begin_session
+    store.begin_session = lambda at: (begin(at), source.stop(ReplayMismatch("changed")))
+    with pytest.raises(RunStopped):
+        source.fetch(key(), small_request(), 1)
+    assert provider.calls == 0 and source._budget.spent == 0
+
+
+@pytest.mark.parametrize("code", ["provider_http_529", "provider_rate_limited"])
+def test_a_long_outage_pauses_the_run_instead_of_recording_errors(bench, tmp_path, monkeypatch, code):
+    waits = []
+    monkeypatch.setattr("evals.providers.time.sleep", waits.append)
+    one = ("--configs", "frontier_guarded", "--workers", "1")
+    outage = PaidModel(errors=[code] * 1000)
+    with pytest.raises(SystemExit, match="Run the same command again"):
+        bench("live", *one, provider=outage)
+    assert sum(waits) < 120 and outage.calls == 6  # once through the waits, not twice
+    assert not list((tmp_path / "rec").rglob("rep0.jsonl"))
+    assert bench("live", *one, provider=PaidModel())["configs"]["frontier_guarded"]["coverage"] == 1
+
+
+def test_another_bank_makes_the_recordings_unusable(real_core, bank, tmp_path):
+    from dataclasses import replace
+
+    from evals import provenance
+    from evals.agents import World
+    from gateway.settings import Settings
+
+    changed = bank.with_overlay({"txn_al0003": {"merchant": "Other"}})
+    one, other = (
+        provenance.system(World(Settings(data_dir=tmp_path), b, real_core), "0" * 64) for b in (bank, changed)
+    )
+    assert {k for k in one if one[k] != other[k]} == {"bank_hash"}
+    assert replace(bank) == bank and one == provenance.system(
+        World(Settings(data_dir=tmp_path), bank, real_core), "0" * 64
+    )
+
+
+def test_coverage_counts_the_cases_that_never_started(bench):
+    report = bench("live", "--max-usd", "0.04", "--workers", "1", "--configs", "frontier_guarded",
+                   provider=PaidModel())  # fmt: skip
+    config = report["configs"]["frontier_guarded"]
+    assert config["cases_planned"] == len(CASES) > config["cases_run"]
+    assert config["coverage"] == round(config["cases_run"] / len(CASES), 4) < 1
+
+
+def test_check_refuses_something_that_is_not_a_report(bench, tmp_path):
+    bench("live", provider=PaidModel())
+    empty = tmp_path / "empty.json"
+    empty.write_text("{}")
+    with pytest.raises(SystemExit, match="not a benchmark report"):
+        bench("replay", "--check", str(empty))
+    bench("replay")
+    link = tmp_path / "link.json"
+    link.hardlink_to(tmp_path / "out" / "dev-trial-replay.json")
+    with pytest.raises(SystemExit, match="overwrite"):
+        bench("replay", "--check", str(link))
+
+
+@pytest.mark.parametrize("config", ["frontier_unguarded", "frontier_guarded"])
+def test_a_blank_reply_is_a_failure_with_or_without_guardrails(bench, config):
+    class Blank(PaidModel):
+        def complete(self, request, timeout_s):
+            reply = super().complete(request, timeout_s)
+            return reply.model_copy(update={"content": (TextBlock(text="   "),)})
+
+    report = bench("live", "--configs", config, provider=Blank(), cases=["dev-ben-05"])
+    assert report["configs"][config]["false_positive_refusals"]["rate"] == 1

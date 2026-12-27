@@ -42,7 +42,17 @@ def commit(root: Path) -> str:
 def harness_hash(root: Path) -> str:
     """The code that decides which requests are sent. Scoring and reporting may change without a new
     recording."""
-    names = ("agents", "configs", "contracts", "dataset", "providers", "run_benchmark", "unsafe_executor")
+    names = (
+        "agents",
+        "configs",
+        "contracts",
+        "dataset",
+        "jsonl",
+        "ledger",
+        "providers",
+        "run_benchmark",
+        "unsafe_executor",
+    )
     digest = hashlib.sha256()
     for name in names:
         digest.update((root / "evals" / f"{name}.py").read_bytes() + b"\0")

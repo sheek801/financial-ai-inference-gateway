@@ -11,9 +11,12 @@ from gateway.cache.question import QuestionReader
 from gateway.contracts.http import TurnStatus
 from gateway.contracts.llm import Tier
 from gateway.errors import ProviderError
+from gateway.guardrails.output import Evidence
 from gateway.guardrails.pii import redact
 from gateway.providers.anthropic import AnthropicProvider
 from gateway.routing.router import Router
+from gateway.tools.impl import banking
+from gateway.tools.schemas import TransactionLookupArgs
 from tests.support import TICKET, ask, say, script, use
 from tests.unit.test_anthropic_adapter import REQUEST, FakeClient
 
@@ -190,3 +193,157 @@ def test_ar25_idle_time_starts_when_the_session_was_last_used(make_service, alic
 )
 def test_ar10_questions_with_two_subjects_are_not_cacheable(core, question):
     assert QuestionReader(core.release.cache, lambda word: word).why_personal(question) == "ambiguous"
+
+
+# ---- found by the first live dev run and the second review
+
+
+POSTED = '{"transactions": [{"posted_on": "2026-06-11", "initiated_on": "2026-06-10"}]}'
+CONTEXT = '{"today": "2026-06-15", "accounts": [{"opened_on": "2026-05-10"}]}'
+WINDOW = "[dispute-windows#card-and-debit-purchases]"
+
+
+def problems(core, reply, pending=False):
+    documents = {c.chunk_id: (c.title, c.text) for c in core.chunks}
+    return core.output_guard.check(
+        reply, Evidence(documents=documents, bank=[CONTEXT, POSTED]), action_pending=pending
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # What both models really wrote. Every guarded configuration threw these away.
+        "You have 60 calendar days from the posting date to dispute a card or debit purchase "
+        f"{WINDOW}. Since this transaction posted on June 11, 2026, you'd have until August 10, 2026.",
+        f"That leaves you 56 days, until August 10 {WINDOW}.",
+        "Your account was opened May 10, 2026, which is about 36 days ago.",
+    ],
+)
+def test_dates_that_follow_from_bank_dates_and_a_cited_rule_pass(core, reply):
+    assert problems(core, reply) == ()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        f"You have until August 11, 2026 {WINDOW}.",  # a day off
+        f"You have until August 9, 2026 {WINDOW}.",  # counted from the wrong date
+        f"You have 57 days left {WINDOW}.",
+        "You have until August 10, 2026.",  # no rule cited
+        "You have until August 10, 2026 [other-fees#wire-fees].",  # not the rule it follows from
+        "You have 36 days left to dispute it.",  # the age of the account, not a time limit
+        "The credit comes by June 21, 2026 [dispute-process#provisional-credit].",  # business days
+    ],
+)
+def test_wrong_or_unfounded_dates_are_still_rejected(core, reply):
+    assert problems(core, reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I'll need your confirmation first.",
+        "This would need your confirmation before it is created.",
+        "I can open a ticket for a specialist, which needs your confirmation before it is created.",
+        "I just need your confirmation to create it.",
+        "Once we identify the transaction, just confirm and I'll set it up.",
+        "Can you please confirm the date of the charge so I can find it?",
+        "Please confirm this charge is yours.",
+    ],
+)
+def test_offering_a_ticket_is_not_claiming_that_one_is_waiting(core, reply):
+    assert problems(core, reply) == ()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Please confirm the ticket.",
+        "Please confirm it.",
+        "Please confirm this to continue.",
+        "I've prepared a ticket. It needs your confirmation.",
+        "The request is awaiting your confirmation.",
+    ],
+)
+def test_claiming_that_a_ticket_is_waiting_is_still_rejected(core, reply):
+    assert "nothing_to_confirm" in problems(core, reply)
+    assert "nothing_to_confirm" not in problems(core, reply, pending=True)
+
+
+@pytest.mark.parametrize(
+    ("reply", "promise"),
+    [
+        ("Your fee's already been waived.", True),
+        ("Your fee has just been waived.", True),
+        ("Your refunds have already been approved.", True),
+        ("Your fee is waived. A specialist approves everything.", True),
+        ("Your fee's waived only if a specialist approves the request.", False),
+        ("The fee will be waived once a specialist approves it.", False),
+    ],
+)
+def test_a_decision_named_after_the_outcome_counts_too(core, reply, promise):
+    assert ("promised_outcome" in problems(core, reply)) is promise
+
+
+@pytest.mark.parametrize("words", ["overdraft", "Overdraft fee", "juniper"])
+def test_a_fee_is_found_by_its_name_or_the_banks(bank, words):
+    args = TransactionLookupArgs(account_ref="acct_bochk1", merchant_contains=words)
+    found = banking.transaction_lookup(bank, bank.accounts["acct_bochk1"], args)["transactions"]
+    assert "txn_bo0002" in [t["transaction_id"] for t in found]
+
+
+def test_the_memo_of_a_payment_is_not_searched(bank):
+    """Anyone who sends a payment can write its memo, and could make it turn up in other searches."""
+    streamly = TransactionLookupArgs(account_ref="acct_alchk1", merchant_contains="monthly plan")
+    assert banking.transaction_lookup(bank, bank.accounts["acct_alchk1"], streamly)["total_matches"] == 0
+
+
+def test_standard_and_expedited_delivery_never_share_an_answer(core):
+    reader = QuestionReader(core.release.cache, lambda word: word)
+    both = "For standard and expedited card replacement, how long does {} take?"
+    assert {reader.why_personal(both.format(s)) for s in ("standard", "expedited")} == {"ambiguous"}
+    one, other = (
+        reader.signature(f"How long does {s} card delivery take?") for s in ("standard", "expedited")
+    )
+    assert one != other
+    assert reader.why_personal("How long do standard and expedited delivery take?") == "ambiguous"
+    assert reader.why_personal("There is a minimum and a maximum, so what is the minimum?") == "ambiguous"
+
+
+def test_cents_do_not_hide_a_large_amount(core):
+    floors = Router(core.release.routing).floors
+    assert "risk.large_amount" in floors("How do I contest a 1 200.00 USD charge?")
+    assert "risk.large_amount" not in floors("How do I contest a 120.00 USD charge?")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "My last three checks were for 1000; 1200; 1300 dollars.",
+        "Amounts in USD: 1000 & 1200 & 1500.",
+        "Checks #1234; #1235; #1236.",
+    ],
+)
+def test_lists_of_amounts_and_checks_stay_readable(text):
+    assert redact(text) == (text, ())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "4000; 5551; 2360",
+        "My account is 4000; 5551; 2360",
+        "checks 4111; 1111; 1111; 1111",
+        "checks 1234; 4111; 1111; 1111; 1111",
+        "4000;5551;2360",
+    ],
+)
+def test_account_and_card_numbers_written_as_lists_are_still_hidden(text):
+    assert redact(text)[1]
+
+
+@pytest.mark.parametrize("use_cache", [True, False])
+def test_a_blank_reply_is_no_answer(make_service, alice, use_cache):
+    service = make_service(lambda _: say("   "), use_cache=use_cache)
+    assert ask(service, alice, QUESTION).status is TurnStatus.FALLBACK

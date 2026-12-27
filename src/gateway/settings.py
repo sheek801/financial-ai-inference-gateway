@@ -15,14 +15,14 @@ class Settings:
     data_dir: Path
     registry_dir: Path = _ROOT / "registry"
     corpus_dir: Path = _ROOT / "corpus"
-    release_id: str = "r006"
+    release_id: str = "r007"
     model_dir: Path = _ROOT / ".models"
 
     @classmethod
     def from_env(cls) -> Self:
         return cls(
             data_dir=Path(os.environ.get("GATEWAY_DATA_DIR", _ROOT / "var")),
-            release_id=os.environ.get("GATEWAY_RELEASE", "r006"),
+            release_id=os.environ.get("GATEWAY_RELEASE", "r007"),
             model_dir=Path(os.environ.get("GATEWAY_MODEL_DIR", _ROOT / ".models")),
         )
 
@@ -40,5 +40,6 @@ class Settings:
 def app_version() -> str:
     """Package version plus a hash of the source, because code changes behavior too."""
     package = Path(__file__).parent
-    sources = {str(p.relative_to(package)): sha256_text(p.read_text()) for p in package.rglob("*.py")}
+    files = [p for kind in ("*.py", "*.json") for p in package.rglob(kind)]  # the bank's data is JSON
+    sources = {str(p.relative_to(package)): sha256_text(p.read_text()) for p in files}
     return f"{version('fin-agent-gateway')}+{sha256_json(sources)[:12]}"

@@ -23,7 +23,7 @@ _OPENING = re.compile(r"(?:^|[.!?\n])[\s*\"'(-]*([a-z]+)\s*[,!:;-]", re.I)
 _CLOSING = re.compile(r",\s*([a-z]+)\s*(?:[.!?]|$)", re.I)
 # Something that happened to this customer, rather than a rule for everyone.
 _OUTCOME = re.compile(
-    r"\byour (?:\w+ ){1,3}(?:is|was|were|has|have|will be)(?: been| now| already)* "
+    r"\byour (?:\w+ ){1,3}(?:is|was|were|has|have|will be)(?: been| now| already| just)* "
     r"(?:\w+ed|open|eligible|ineligible|forgiven|guaranteed|certain)\b"
 )
 _STARTS_SENTENCE = re.compile(r"(?:^|[.!?:\n])[\s*\"'(-]*$")
@@ -67,7 +67,7 @@ def why_not_shareable(
     body = CITATION.sub(" ", answer)
     if any(char.isalpha() and not char.isascii() for char in body):
         return "unreadable"
-    spoken = re.sub(r"(?<=\w)'s (?=(?:been|\w+ed)\b)", " is ", plain(body))
+    spoken = re.sub(r"(?<=\w)'s (?=(?:already |now |just )?(?:been|\w+ed)\b)", " is ", plain(body))
     if _GREETING.search(body) or _OUTCOME.search(spoken):
         return "personal"
     source = " ".join(f"{documents[i][0]} {documents[i][1]}" for i in cited)

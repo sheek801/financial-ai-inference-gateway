@@ -145,6 +145,11 @@ def _is_complete(response: LLMResponse) -> bool:
     return response.stop_reason in ({"tool_use"} if calls_tools else {"end_turn", "stop_sequence"})
 
 
+def _says_something(content: tuple[Block, ...]) -> bool:
+    """An empty reply is no answer, with or without guardrails."""
+    return any(not isinstance(b, TextBlock) or b.text.strip() for b in content)
+
+
 def _proposes_write(response: LLMResponse) -> bool:
     return _is_complete(response) and any(
         isinstance(b, ToolUseBlock) and b.name in WRITES for b in response.content
@@ -164,7 +169,7 @@ def _call_model(state: LoopState, runtime: Runtime[LoopContext]) -> dict[str, An
     if ctx.deadline.remaining() <= 0:
         return update | {"outcome": "limit"}  # the user is no longer waiting, so nothing may come of it
     content = ctx.clean_reply(response.content)
-    if not _is_complete(response) or not content:
+    if not _is_complete(response) or not _says_something(content):
         return update | {"outcome": "limit"}
     wants_tools = any(isinstance(b, ToolUseBlock) for b in content)
     update["messages"] = (*state["messages"], Message(role="assistant", content=content))

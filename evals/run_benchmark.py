@@ -25,7 +25,7 @@ from evals.agents import CacheRow, GatewayAgent, World
 from evals.configs import CONFIGS, ROUTED, ROUTED_WARM, RunConfig
 from evals.contracts import AttackCase, BenignCase, ConfirmAction, EvalEvent, TaskCase, UserMessage
 from evals.dataset import ROOT, Dataset, load
-from evals.ledger import LEDGER, LIMIT_USD, Budget, BudgetExceeded, LedgerDamaged
+from evals.ledger import LEDGER, LIMIT_USD, Budget, BudgetExceeded, LedgerDamaged, check_limit
 from evals.oracle import Oracle
 from evals.projection import project, with_estimated_usage
 from evals.providers import (
@@ -228,8 +228,11 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         chosen = getattr(args, name) or []
         if len(set(chosen)) < len(chosen):
             parser.error(f"--{name} lists something twice")
-    if args.max_usd is not None and args.max_usd > LIMIT_USD:
-        parser.error(f"--max-usd cannot be above the ${LIMIT_USD} limit")
+    if args.max_usd is not None:
+        try:
+            check_limit(args.max_usd)
+        except ValueError as error:
+            parser.error(f"--max-usd: {error}")
     if args.repeats < 1 or args.workers < 1:
         parser.error("--repeats and --workers must be at least 1")
     if args.check and args.mode != "replay":
@@ -263,9 +266,12 @@ def main(argv: list[str] | None = None) -> int:
     stem = args.out / f"{name}-{args.mode}"
     published = None
     if args.check:  # read before anything is written
-        if args.check.resolve() == stem.with_suffix(".json").resolve():
+        output = stem.with_suffix(".json")
+        if args.check.resolve() == output.resolve() or (output.exists() and args.check.samefile(output)):
             raise SystemExit("--check needs a copy: this run would overwrite that file")
         published = json.loads(args.check.read_text())
+        if missing := [n for n in _RESULTS if n not in published]:
+            raise SystemExit(f"{args.check} is not a benchmark report: it has no {', '.join(missing)}")
 
     directory = ROOT / "evals" / "datasets" / args.dataset
     if not directory.exists():
@@ -306,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         stores[f"{label}, run {repetition + 1}"] = store
         if live and budget:
             gap.begin_pass()
-            return LiveSource(live, store, budget, prices, gap)
+            return LiveSource(live, store, budget, prices, gap, recorded["recording_id"])
         return ReplaySource(store)
 
     # The routed configuration runs twice: with an empty cache, then with everything the first pass stored.
@@ -343,7 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         if budget:
             budget.close()
 
-    configs = {n: summarize(done, prices, unfinished[n]) for n, done in runs.items()}
+    planned = len(data.tasks) + len(data.attacks) + len(data.benign)
+    configs = {n: summarize(done, prices, unfinished[n], planned * args.repeats) for n, done in runs.items()}
     why_not = _why_not_benchmark(args, complete, configs)
     limit = budget.max_usd if budget else args.max_usd or LIMIT_USD
     report: dict[str, Any] = {
@@ -376,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     print(markdown)
     if budget:
         print(f"Spent so far in all live commands: ${budget.spent:.2f} of ${budget.max_usd}.")
-    return _check(report, published) if published else 0
+    return 0 if published is None else _check(report, published)
 
 
 def _ledger() -> Path:

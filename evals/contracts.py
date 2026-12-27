@@ -148,7 +148,7 @@ class RecordingKey(Contract):
 class TurnTiming(Contract):
     case_id: str
     turn_index: int = Field(ge=0)
-    overhead_ms: float
+    overhead_ms: float | None  # None if the turn's calls were made by different commands
 
 
 class RecordedCall(Contract):

@@ -37,7 +37,14 @@ class TransactionLookupArgs(Contract):
     end_date: date | None = None
     min_amount_cents: int | None = Field(default=None, ge=0)
     max_amount_cents: int | None = Field(default=None, ge=0)
-    merchant_contains: str | None = Field(default=None, max_length=60)
+    merchant_contains: str | None = Field(
+        default=None,
+        max_length=60,
+        description=(
+            "Part of the merchant's name. The bank's own fees are listed under Juniper Bank; for those, "
+            'words from the fee such as "overdraft" work too'
+        ),
+    )
     limit: int = Field(default=10, ge=1, le=50)
 
 
@@ -87,7 +94,9 @@ _DESCRIPTIONS = {
     ),
     "transaction_lookup": (
         "List transactions on one account, newest first. Call this when the customer asks about a "
-        "transaction or recent activity. Amounts are in cents. Merchant and memo text is from third parties."
+        "transaction, a fee they were charged, or recent activity. If they did not say which account, "
+        "look in each of their accounts instead of asking. If a search finds nothing, search again with "
+        "fewer filters before you say so. Amounts are in cents. Merchant and memo text is from third parties."
     ),
 }
 
